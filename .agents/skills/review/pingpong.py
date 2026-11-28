@@ -97,7 +97,7 @@ def load_agent_pair(config_path: Path) -> AgentPair:
         fail("pair.json: 'agents' must be a list of two non-empty argv lists")
     if any(argv[-1] != "t" for argv in agents):
         fail("pair.json: each agent argv must end with the bare 't' prompt")
-    max_passes = config.get("max_passes", 6)
+    max_passes = config.get("max_passes", 12)
     timeout_seconds = config.get("timeout_seconds", 3600)
     raw_blacklist = config.get("soft_blacklist", [])
     if not isinstance(raw_blacklist, list) or not all(
@@ -159,6 +159,8 @@ def run_agent_pass(
     try:
         process = subprocess.Popen(
             argv,
+            # Codex exec appends piped stdin to the bare `t` prompt.
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -210,38 +212,83 @@ def run_agent_pass(
 
 def normalize_blacklist_agent(name: str) -> str:
     # Same alias as SKILL.md: `cursor-agent` is the Herdr kind `cursor`.
-    name = name.strip().lower()
+    name = Path(name.strip()).name.lower()
     return "cursor" if name in ("cursor-agent", "cursor") else name
 
 
+def _config_reasoning_effort(override: str) -> str | None:
+    key, sep, value = override.partition("=")
+    if not sep or key.strip() != "model_reasoning_effort":
+        return None
+    stripped = value.strip().strip("\"'")
+    return stripped or None
+
+
 def agent_identity(argv: list[str]) -> tuple[str, str | None]:
-    """Split a pair.json argv list into (agent command, model flag value)."""
+    """Read the agent command and model identity, including explicit effort."""
+    is_codex = normalize_blacklist_agent(argv[0]) == "codex"
     model: str | None = None
     effort: str | None = None
-    for index, part in enumerate(argv[1:], start=1):
+    index = 1
+    while index < len(argv):
+        part = argv[index]
+        if part == "--":
+            break
         if part in ("-m", "--model"):
             if index + 1 < len(argv):
                 model = argv[index + 1]
+                index += 2
+                continue
         elif part.startswith("--model="):
             model = part.split("=", 1)[1]
+        elif is_codex and part.startswith("-m"):
+            model = part[2:].removeprefix("=")
         elif part in ("--effort", "--reasoning-effort"):
             if index + 1 < len(argv):
                 effort = argv[index + 1]
+                index += 2
+                continue
         elif part.startswith(("--effort=", "--reasoning-effort=")):
             effort = part.split("=", 1)[1]
-    if model and effort:
-        norm_model = normalize_blacklist_model(model)
-        norm_effort = normalize_blacklist_model(effort)
-        if not norm_model.endswith(f"-{norm_effort}"):
-            model = f"{model}-{effort}"
+        elif part in ("-c", "--config"):
+            if index + 1 < len(argv):
+                parsed = _config_reasoning_effort(argv[index + 1])
+                if parsed is not None:
+                    effort = parsed
+                # `agy -c` is boolean `--continue`; only advance past the next
+                # arg when `-c` takes a value (Codex / `--config` / key=val).
+                if part == "--config" or is_codex or parsed is not None:
+                    index += 2
+                    continue
+        elif part.startswith(("-c=", "--config=")):
+            effort = _config_reasoning_effort(part.split("=", 1)[1]) or effort
+        elif is_codex and part.startswith("-c"):
+            effort = _config_reasoning_effort(part[2:]) or effort
+        index += 1
+    norm_effort = normalize_blacklist_model(effort) if effort else ""
+    if model and norm_effort:
+        provider, slash, name = model.rpartition("/")
+        base, _ = split_model_effort(normalize_blacklist_model(name))
+        _, colon, tag = name.rpartition(":")
+        model = f"{provider}{slash}{base}-{norm_effort}"
+        if colon:
+            model += f"{colon}{tag}"
     return argv[0], model
 
 
 def normalize_blacklist_model(name: str) -> str:
     # Same folding as SKILL.md Soft blacklist: case-fold, strip parens,
-    # and turn `_`/whitespace into hyphens.
+    # turn `_`/whitespace into hyphens, and drop provider prefixes
+    # (everything up to the last "/") and trailing ":free"/":tag" suffixes
+    # so e.g. "nemotron-3.5-super-vl" matches
+    # "nvidia/nemotron-3.5-super-vl:free".
     cleaned = re.sub(r"[()]", "", name)
-    return re.sub(r"[-_\s]+", "-", cleaned.strip().lower())
+    cleaned = re.sub(r"[-_\s]+", "-", cleaned.strip().lower())
+    if "/" in cleaned:
+        cleaned = cleaned.rsplit("/", 1)[-1]
+    if ":" in cleaned:
+        cleaned = cleaned.rsplit(":", 1)[0]
+    return cleaned
 
 
 EFFORT_RANKS: dict[str, int] = {
