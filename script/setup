@@ -95,6 +95,8 @@ pi_search_path() {
 install_pi() {
 	pi_path="$(pi_search_path):$PATH"
 	if PATH="$pi_path" command -v pi >/dev/null 2>&1; then
+		# Checks pi.dev and installs only when that release is newer.
+		PATH="$pi_path" pi update </dev/null
 		return 0
 	fi
 	mkdir -p "$HOME/.local/bin"
@@ -119,16 +121,35 @@ install_pi_packages() {
 	PATH="$pi_path" pi update --extensions </dev/null
 }
 
-# Codex CLI ships on npm only for Linux; npm from the Pi Node runtime installs
-# it under ~/.local so no sudo is needed.
+# Use the mise Node runtime's npm to manage the user-local Codex package.
 install_codex() {
-	codex_path="$HOME/.local/bin:$(pi_search_path):$PATH"
-	if PATH="$codex_path" command -v codex >/dev/null 2>&1; then
+	codex_bin="$HOME/.local/bin/codex"
+	codex_package="$HOME/.local/lib/node_modules/@openai/codex/package.json"
+	if [ ! -f "$codex_package" ] && PATH="$HOME/.local/bin:$PATH" command -v codex >/dev/null 2>&1; then
 		return 0
 	fi
-	PATH="$(pi_search_path):$PATH" npm install --global --prefix "$HOME/.local" @openai/codex
-	if ! PATH="$codex_path" command -v codex >/dev/null 2>&1; then
-		echo "Codex was installed, but codex is not on PATH." >&2
+
+	node22_dir=$(mise where node@22)
+	npm_path="$node22_dir/bin:$PATH"
+	installed_version=
+	selected_version=latest
+	if [ -f "$codex_package" ]; then
+		installed_version=$(PATH="$npm_path" "$node22_dir/bin/node" -p 'require(process.argv[1]).version' "$codex_package")
+		latest_version_json=$(PATH="$npm_path" "$node22_dir/bin/npm" view @openai/codex dist-tags.latest --json --prefer-online)
+		# Reuse the SemVer implementation bundled with this npm installation.
+		selected_version=$(PATH="$npm_path" "$node22_dir/bin/node" -e '
+const [npmPackage, installed, latestJson] = process.argv.slice(1);
+const semver = require("node:module").createRequire(npmPackage)("semver");
+const latest = JSON.parse(latestJson);
+console.log(semver.lt(installed, latest) ? latest : installed);
+' "$node22_dir/lib/node_modules/npm/package.json" "$installed_version" "$latest_version_json")
+	fi
+
+	if [ "$installed_version" != "$selected_version" ] || [ ! -f "$codex_bin" ] || [ ! -x "$codex_bin" ]; then
+		PATH="$npm_path" "$node22_dir/bin/npm" install --global --prefix "$HOME/.local" "@openai/codex@$selected_version"
+	fi
+	if [ ! -f "$codex_bin" ] || [ ! -x "$codex_bin" ]; then
+		echo "Codex was installed, but $codex_bin is missing or not executable." >&2
 		exit 1
 	fi
 }
@@ -155,9 +176,14 @@ install_hermes() {
 # runs `agy install`, which may edit shell rc to put that dir on PATH. setsid
 # keeps first-run prompts off /dev/tty; macOS does not ship it, so close stdin
 # instead. Run `agy` later to sign in.
+# macOS calls this with no arguments, so an existing agy stays as it is.
+# Linux passes --update. Homebrew upgrades the antigravity-cli cask.
 install_agy() {
 	agy_path="$HOME/.local/bin:$PATH"
-	if PATH="$agy_path" command -v agy >/dev/null 2>&1; then
+	if agy_bin=$(PATH="$agy_path" command -v agy); then
+		if [ "${1:-}" = --update ] && [ "$agy_bin" = "$HOME/.local/bin/agy" ]; then
+			PATH="$agy_path" agy update </dev/null
+		fi
 		return 0
 	fi
 	mkdir -p "$HOME/.local/bin"
@@ -213,6 +239,94 @@ install_claude() {
 	if ! PATH="$claude_path" command -v claude >/dev/null 2>&1; then
 		echo "Claude Code was installed, but claude is not on PATH." >&2
 		exit 1
+	fi
+}
+
+run_bash_installer() (
+	installer=$(mktemp)
+	trap 'rm -f "$installer"' 0
+	curl -fsSL "$1" -o "$installer"
+	bash "$installer" </dev/null
+)
+
+# Cursor can exit successfully after printing that its update check failed.
+install_cursor() {
+	cursor_path="$HOME/.local/bin:$PATH"
+	if cursor_bin=$(PATH="$cursor_path" command -v cursor-agent); then
+		if [ "$cursor_bin" != "$HOME/.local/bin/cursor-agent" ]; then
+			return 0
+		fi
+		if ! output=$(LC_ALL=C PATH="$cursor_path" "$cursor_bin" update </dev/null 2>&1); then
+			printf '%s\n' "$output" >&2
+			exit 1
+		fi
+		case "$output" in
+			*"Couldn't check for updates"*)
+				printf '%s\n' "$output" >&2
+				exit 1
+				;;
+			?*) printf '%s\n' "$output" ;;
+		esac
+		return 0
+	fi
+	mkdir -p "$HOME/.local/bin"
+	PATH="$cursor_path" run_bash_installer https://cursor.com/install
+	if [ ! -f "$HOME/.local/bin/cursor-agent" ] || [ ! -x "$HOME/.local/bin/cursor-agent" ]; then
+		echo "Cursor CLI was installed, but $HOME/.local/bin/cursor-agent is missing or not executable." >&2
+		exit 1
+	fi
+}
+
+# Keep Grok's installer and updater in their native directory so Cursor can
+# keep the agent alias in ~/.local/bin.
+install_grok() {
+	grok_dir="$HOME/.grok/bin"
+	grok_bin="$grok_dir/grok"
+	grok_path="$grok_dir:$HOME/.local/bin:$PATH"
+	if [ -f "$grok_bin" ] && [ -x "$grok_bin" ]; then
+		report=$(PATH="$grok_path" "$grok_bin" update --check --json </dev/null)
+		node_path=$(pi_search_path)
+		available=$(PATH="$node_path:$PATH" node -e '
+const report = JSON.parse(process.argv[1]);
+if (report.error) {
+	console.error(report.error);
+	process.exit(1);
+}
+if (typeof report.updateAvailable !== "boolean") {
+	console.error("grok update --check did not report updateAvailable");
+	process.exit(1);
+}
+process.stdout.write(report.updateAvailable ? "yes" : "no");
+' "$report")
+		if [ "$available" = yes ]; then
+			SHELL=/bin/sh GROK_BIN_DIR="$grok_dir" PATH="$grok_path" "$grok_bin" update </dev/null
+		fi
+	elif PATH="$grok_path" command -v grok >/dev/null 2>&1; then
+		return 0
+	else
+		# SHELL=sh skips rc edits. Putting GROK_BIN_DIR on PATH skips extra links.
+		SHELL=/bin/sh GROK_BIN_DIR="$grok_dir" PATH="$grok_path" run_bash_installer https://x.ai/cli/install.sh
+	fi
+	if [ ! -f "$grok_bin" ] || [ ! -x "$grok_bin" ]; then
+		echo "Grok Build was installed, but $grok_bin is missing or not executable." >&2
+		exit 1
+	fi
+	mkdir -p "$HOME/.local/bin"
+	grok_link="$HOME/.local/bin/grok"
+	if [ ! -e "$grok_link" ] && [ ! -L "$grok_link" ]; then
+		ln -s "$grok_bin" "$grok_link"
+	fi
+	if [ ! -f "$grok_link" ] || [ ! -x "$grok_link" ]; then
+		echo "Grok Build is installed, but $grok_link is not a working launcher." >&2
+		exit 1
+	fi
+	agent_link="$HOME/.local/bin/agent"
+	# Repair aliases left behind by older Grok installers.
+	if [ -x "$HOME/.local/bin/cursor-agent" ] && [ -L "$agent_link" ]; then
+		agent_target=$(readlink "$agent_link")
+		case "$agent_target" in
+			"$grok_dir/agent" | "$grok_bin") ln -sf cursor-agent "$agent_link" ;;
+		esac
 	fi
 }
 
@@ -278,7 +392,9 @@ setup_linux() {
 	install_codex
 	install_hermes
 	install_claude
-	install_agy
+	install_agy --update
+	install_cursor
+	install_grok
 }
 
 main() {
