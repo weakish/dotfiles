@@ -249,36 +249,8 @@ run_bash_installer() (
 	bash "$installer" </dev/null
 )
 
-# Cursor can exit successfully after printing that its update check failed.
-install_cursor() {
-	cursor_path="$HOME/.local/bin:$PATH"
-	if cursor_bin=$(PATH="$cursor_path" command -v cursor-agent); then
-		if [ "$cursor_bin" != "$HOME/.local/bin/cursor-agent" ]; then
-			return 0
-		fi
-		if ! output=$(LC_ALL=C PATH="$cursor_path" "$cursor_bin" update </dev/null 2>&1); then
-			printf '%s\n' "$output" >&2
-			exit 1
-		fi
-		case "$output" in
-			*"Couldn't check for updates"*)
-				printf '%s\n' "$output" >&2
-				exit 1
-				;;
-			?*) printf '%s\n' "$output" ;;
-		esac
-		return 0
-	fi
-	mkdir -p "$HOME/.local/bin"
-	PATH="$cursor_path" run_bash_installer https://cursor.com/install
-	if [ ! -f "$HOME/.local/bin/cursor-agent" ] || [ ! -x "$HOME/.local/bin/cursor-agent" ]; then
-		echo "Cursor CLI was installed, but $HOME/.local/bin/cursor-agent is missing or not executable." >&2
-		exit 1
-	fi
-}
-
-# Keep Grok's installer and updater in their native directory so Cursor can
-# keep the agent alias in ~/.local/bin.
+# Keep Grok's installer and updater in their native directory; link its
+# launchers into ~/.local/bin ourselves.
 install_grok() {
 	grok_dir="$HOME/.grok/bin"
 	grok_bin="$grok_dir/grok"
@@ -301,8 +273,9 @@ process.stdout.write(report.updateAvailable ? "yes" : "no");
 		if [ "$available" = yes ]; then
 			SHELL=/bin/sh GROK_BIN_DIR="$grok_dir" PATH="$grok_path" "$grok_bin" update </dev/null
 		fi
-	elif PATH="$grok_path" command -v grok >/dev/null 2>&1; then
-		return 0
+	# A failed assignment in the elif test would stick and clear grok_bin.
+	elif grok_on_path=$(PATH="$grok_path" command -v grok); then
+		grok_bin=$grok_on_path
 	else
 		# SHELL=sh skips rc edits. Putting GROK_BIN_DIR on PATH skips extra links.
 		SHELL=/bin/sh GROK_BIN_DIR="$grok_dir" PATH="$grok_path" run_bash_installer https://x.ai/cli/install.sh
@@ -312,22 +285,22 @@ process.stdout.write(report.updateAvailable ? "yes" : "no");
 		exit 1
 	fi
 	mkdir -p "$HOME/.local/bin"
-	grok_link="$HOME/.local/bin/grok"
-	if [ ! -e "$grok_link" ] && [ ! -L "$grok_link" ]; then
-		ln -s "$grok_bin" "$grok_link"
-	fi
-	if [ ! -f "$grok_link" ] || [ ! -x "$grok_link" ]; then
-		echo "Grok Build is installed, but $grok_link is not a working launcher." >&2
-		exit 1
-	fi
-	agent_link="$HOME/.local/bin/agent"
-	# Repair aliases left behind by older Grok installers.
-	if [ -x "$HOME/.local/bin/cursor-agent" ] && [ -L "$agent_link" ]; then
-		agent_target=$(readlink "$agent_link")
-		case "$agent_target" in
-			"$grok_dir/agent" | "$grok_bin") ln -sf cursor-agent "$agent_link" ;;
-		esac
-	fi
+	for launcher in grok agent; do
+		link="$HOME/.local/bin/$launcher"
+		if [ "$link" = "$grok_bin" ]; then
+			continue
+		fi
+		# Replace stale symlinks, such as the old agent -> cursor-agent alias.
+		if [ -e "$link" ] && [ ! -L "$link" ]; then
+			echo "Cannot link Grok Build: $link already exists and is not a symlink." >&2
+			exit 1
+		fi
+		ln -sf "$grok_bin" "$link"
+		if [ ! -f "$link" ] || [ ! -x "$link" ]; then
+			echo "Grok Build is installed, but $link is not a working launcher." >&2
+			exit 1
+		fi
+	done
 }
 
 setup_macos() {
@@ -393,7 +366,6 @@ setup_linux() {
 	install_hermes
 	install_claude
 	install_agy --update
-	install_cursor
 	install_grok
 }
 

@@ -211,9 +211,7 @@ def run_agent_pass(
 
 
 def normalize_blacklist_agent(name: str) -> str:
-    # Same alias as SKILL.md: `cursor-agent` is the Herdr kind `cursor`.
-    name = Path(name.strip()).name.lower()
-    return "cursor" if name in ("cursor-agent", "cursor") else name
+    return Path(name.strip()).name.lower()
 
 
 def _config_reasoning_effort(override: str) -> str | None:
