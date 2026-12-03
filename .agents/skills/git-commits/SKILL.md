@@ -91,7 +91,7 @@ Assisted-by: AGENT_NAME:MODEL_VERSION [TOOL1] [TOOL2]
 ```
 
 - `AGENT_NAME` — the AI tool or framework (e.g. `Cursor`, `Claude Code`, `Copilot`)
-- `MODEL_VERSION` — the model that helped **this** commit’s tree (e.g. `cursor-grok-4.6-medium`, `gemini-3.8-flash-high`, `grok-4.6-high`, `gpt-5.6`). For a new commit, take it from the current session identity, not from a different commit. Message-only rewrite and amend union: see below.
+- `MODEL_VERSION` — the specific model slug/version that helped **this** commit’s tree (e.g. `gemini-3.8-flash-high`, `grok-4.6-high`). Do **not** use a bare model family name (e.g. write `gpt-6.1-terra-medium`, not `gpt-6`). For a new commit, take it from the current session identity, not from a different commit. Message-only rewrite and amend union: see below.
 - When writing this session’s own `MODEL_VERSION`, include its effort if `--effort` or `--reasoning-effort` is set. If the slug does not already end with `-<effort>`, append that suffix (e.g. `grok-4.6` + `--reasoning-effort high` → `grok-4.6-high`). Do not append this session’s effort onto existing lines (message-only rewrite, squash ingredients, or prior lines in an amend union).
 - `[TOOL1] [TOOL2]` — optional specialized analysis tools only (e.g. `coccinelle`, `sparse`, `clang-tidy`)
 
