@@ -248,6 +248,7 @@ Bare `t` always targets `HEAD`. In the same turn: check [Soft blacklist](#soft-b
 
 - Reviewed commit **is** `HEAD`
 - Tip is **not** on any remote-tracking ref (`git branch -r --contains HEAD` is empty). If it is, stop and say so — do not amend published history (never force-push, including to `master`)
+- **Branch + SHA pinning (multi-agent):** At the start of the pass, record `start_ref` (`git symbolic-ref -q HEAD || echo HEAD`) and `start_sha` (`git rev-parse HEAD`). If `REVIEW_T_EXPECTED_SHA` or `REVIEW_T_EXPECTED_REF` are set in the environment (by `pingpong.py`), verify they match `(start_ref, start_sha)` before reviewing; if not, stop with no edits. Right before `git commit --amend`, re-check that `(current_ref, HEAD)` still matches `(start_ref, start_sha)`. If either changed (another agent committed or switched branches), **abort the amend**, leave edits in the working tree, and report what moved.
 
 If a guard fails, stop after the report, say why — do not edit the tree and do not amend. Tree fixes can still land via selection on that report (`all` / `y` / labels) or `review-and-fix` / polish the tip (new commit).
 
@@ -303,7 +304,7 @@ When matched: `herdr agent prompt <pane_id> t` (no `--wait`), say which pane you
 
 Require `HERDR_ENV=1`; without it there is no pane to reuse. Follow [herdr](../herdr/SKILL.md) for CLI and IDs. If a Herdr command fails, report the error and stop — do not claim a handoff.
 
-**Otherwise — no pane matches (not in Herdr, no other agent pane in this tab+cwd, or the pair does not match any) — run the driver on `HEAD`:** the [Pingpong keyword](#pingpong-keyword) path with no task (it checks the soft blacklist, then the amend guards, then runs the command in [Headless ping-pong](#headless-ping-pong)). Report its hash chain and exit code; on exit 2, relay the `Need user decision.` questions.
+**Otherwise — no pane matches (not in Herdr, no other agent pane in this tab+cwd, or the pair does not match any) — run the driver on `HEAD`:** the [Pingpong keyword](#pingpong-keyword) path with no task (it checks the soft blacklist, then the amend guards, then runs the command in [Headless ping-pong](#headless-ping-pong)). Report its hash chain and exit code; on exit 2, land a saved tip (step 5) before relaying the `Need user decision.` questions.
 
 After a pane handoff, the next pass on that pane is a later `t` (from them after their tree amend, or from the user). If they have no tree findings, they stop in their pane and do not prompt you. Do not stay `working` to observe that.
 
@@ -320,11 +321,19 @@ Setup: edit `pair.json` next to this skill (tracked in git; a missing or invalid
 - `agents` — a list of exactly two argv lists. Each is the full non-interactive invocation, with the `t` prompt as the final argument, e.g. `["grok", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "-p", "t"]`. Permission bypass is required (nobody is there to approve prompts).
 - `max_passes` — cap on agent passes (default `12`). A pass is one agent run; passes alternate A then B, starting with A.
 - `timeout_seconds` — per-pass timeout (default `3600`).
+- `worktree` — optional isolation mode (default `"clean"`):
+  - `"clean"` — run passes in a fresh detached `git worktree` under `.git/pingpong-worktrees/` so other agents in the main checkout can commit or switch branches freely.
+  - `"cow"` — same detached worktree on the same filesystem, plus a copy-on-write clone (`cp -cR` on macOS, `cp --reflink=auto -a` on Linux) of gitignored files/directories from the main checkout. A destination that escapes the worktree or already exists aborts the run.
+  - `"none"` — run in-place in the current checkout (still protected by branch + SHA pinning).
 - `soft_blacklist` — optional warn-only list (default `[]`; entry shape and matching per [Soft blacklist](#soft-blacklist)). The driver prints a warning for each configured agent argv that matches and continues — it cannot ask; the invoking agent asks the human before launching it.
 
 Run from the repo to review: `python3 .agents/skills/review/pingpong.py` (or `python3 ~/.agents/skills/review/pingpong.py` outside a repo checkout).
 
-What the driver does: reads `pair.json`, then alternates the agents for up to `max_passes` passes. Each pass runs with `REVIEW_T_HEADLESS=1` (so the bare-`t` flow ends its turn instead of attempting a Herdr handoff) and inherits `HERDR_ENV` harmlessly, since the headless check runs before the Herdr steps. Each pass re-checks the amend guards and amends the evolving tip, exactly like the Herdr ping-pong. Output streams through; the driver stops early when a pass output reports `No tree findings`, and also stops (with exit code 2) when a pass prints `Need user decision.` — then the invoking agent relays the questions to the human, applies the answers out-of-band, and reruns the driver. It exits nonzero when an agent exits nonzero, times out, output cannot be drained after process-group cleanup, or the pass limit is reached without a clean report (the pass's output is already on screen when that happens). At the end it prints the hash chain from the reviewed tip to the final tip. It can run for hours (up to `max_passes` × `timeout_seconds`), so start it without a short shell timeout (a background job works) and report the hash chain when it completes.
+The driver reads `pair.json` and alternates the agents for up to `max_passes` passes. It sets `REVIEW_T_HEADLESS=1` to skip Herdr handoffs and passes `REVIEW_T_EXPECTED_SHA` and `REVIEW_T_EXPECTED_REF` to pin each pass to its tip. It checks the branch and SHA before every pass. After a pass returns, it checks the branch again and verifies that any new `HEAD` is a new commit with the same parents as the previous tip. A `HEAD` that points at an earlier tip from this run is rejected, so a reset does not look like an amend.
+
+In `"clean"` or `"cow"` mode, before removing the temp worktree, the driver records `refs/pingpong/<full-start>-to-<full-end>` and prints stderr `pingpong: recorded crash-safety ref <ref>`. That line is not a landing request. On a clean pass or a user-decision stop, after the temp worktree is gone, it lands with `git update-ref` when the original branch is unused and still at the starting SHA, then deletes that ref and prints stdout `pingpong: landed on <branch>`. Otherwise it leaves the ref and prints stdout `pingpong: saved reviewed tip at <ref>`. Follow step 5 only for that stdout line. On failure it keeps the ref and does not land. It retains the temporary worktree if the ref cannot be saved, HEAD cannot be read, HEAD differs from the verified tip, or Git refuses to remove the worktree.
+
+Output streams through. The driver exits early when a pass reports `No tree findings`. If a pass prints `Need user decision.`, the driver exits with code 2 even when the temp worktree was retained, and when the worktree was removed it lands verified amends the same way as a clean finish. The invoking agent lands a saved tip (step 5) before applying the answers out-of-band, then reruns the driver. An agent failure, timeout, output that cannot be drained after process-group cleanup, cleanup failure, or exhaustion of the pass limit produces a nonzero exit code. At the end of a completed review, the driver prints the hash chain. The driver can run for up to `max_passes` × `timeout_seconds`, so start it without a short shell timeout and report the hash chain when it completes.
 
 Stop detection keys off the literal `No tree findings` and `Need user decision.` lines from the bare-`t` report format — contracts defined in [Report, then fix](#report-then-fix); keep those exact strings. If your agents phrase them differently, adjust the driver or accept the `max_passes` cap.
 
@@ -335,8 +344,13 @@ Stop detection keys off the literal `No tree findings` and `Need user decision.`
 1. Implement the task, following the project's `AGENTS.md`; ask before guessing when it needs a product/design choice.
 2. Run the project's documented checks.
 3. Read [git-commits](../git-commits/SKILL.md) and land the work as a **new** commit: use the `--only` form and trailers from [Commit the fixes](#commit-the-fixes) (pathspec of the paths this pass changed; never `git add -A` / `git add .`), but pick the gitmoji and subject from the task itself (e.g. `:new:` for a feature), not as a review follow-up. If the task changed nothing, say so and stop (no empty commit). Do not amend the reviewed tip or rewrite history.
-4. Run the headless driver as in [Headless ping-pong](#headless-ping-pong).
-5. Report the implementation commit (when there was a task) and the driver's hash chain. If the driver exits 2, relay the `Need user decision.` questions and wait; on any other nonzero exit, report the failure. Do not hand off to Herdr.
+4. Record the worktree root (`git rev-parse --show-toplevel`), starting branch or detached state, and full HEAD SHA before running the [headless driver](#headless-ping-pong).
+5. If the driver exits 0 or 2 and prints stdout `pingpong: saved reviewed tip at <ref>`, resolve that ref to its commit SHA. Ignore stderr `pingpong: recorded crash-safety ref`. In the recorded worktree, immediately verify the starting branch or detached state, full HEAD SHA, and that `git status --porcelain --untracked-files=all` succeeds with empty output. Land the tip from that worktree with the matching command. Use the local branch name without the `refs/heads/` prefix. Do this before applying answers on an exit 2 stop, so those answers sit on the verified amends.
+   - Branch: `git checkout --no-overwrite-ignore -B <branch> <reviewed_sha>`
+   - Detached HEAD: `git checkout --no-overwrite-ignore --detach <reviewed_sha>`
+
+   The checkout flag protects ignored local files that collide with incoming paths. If a check fails, leave the tip at the saved ref and report the reason. After a checkout attempt, verify the branch or detached state and HEAD SHA before reporting the outcome. Report any checkout error and the saved ref.
+6. Report the implementation commit (when there was a task), the driver's hash chain, and whether the tip was landed or left at `refs/pingpong/…`. If the driver exits 2, land a saved tip first when step 5 applies, then relay the `Need user decision.` questions and wait. On any other nonzero exit, report the failure and leave a saved ref unlanded. Do not hand off to Herdr.
 
 ### Amend (opt-in only)
 
