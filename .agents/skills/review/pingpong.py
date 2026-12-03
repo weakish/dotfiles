@@ -38,7 +38,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Literal, NamedTuple, NoReturn
+from typing import Literal, NamedTuple
 
 WorktreeMode = Literal["clean", "cow", "none"]
 WORKTREE_MODES: tuple[WorktreeMode, ...] = ("clean", "cow", "none")
@@ -77,22 +77,22 @@ class AgentPair(NamedTuple):
     worktree: WorktreeMode
 
 
-def fail(message: str) -> NoReturn:
-    sys.exit(f"pingpong: {message}")
+class PingpongError(Exception):
+    """Error raised when a ping-pong run cannot proceed."""
 
 
 def load_agent_pair(config_path: Path) -> AgentPair:
     if not config_path.exists():
-        fail(
+        raise PingpongError(
             f"pair.json not found at {config_path} (see the "
             "Headless ping-pong section of SKILL.md)"
         )
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
-        fail(f"pair.json is not valid JSON: {error}")
+        raise PingpongError(f"pair.json is not valid JSON: {error}") from error
     if not isinstance(config, dict):
-        fail("pair.json must contain a JSON object")
+        raise PingpongError("pair.json must contain a JSON object")
     agents = config.get("agents")
     if (
         not isinstance(agents, list)
@@ -104,16 +104,20 @@ def load_agent_pair(config_path: Path) -> AgentPair:
             for argv in agents
         )
     ):
-        fail("pair.json: 'agents' must be a list of two non-empty argv lists")
+        raise PingpongError(
+            "pair.json: 'agents' must be a list of two non-empty argv lists"
+        )
     if any(argv[-1] != "t" for argv in agents):
-        fail("pair.json: each agent argv must end with the bare 't' prompt")
+        raise PingpongError(
+            "pair.json: each agent argv must end with the bare 't' prompt"
+        )
     max_passes = config.get("max_passes", 12)
     timeout_seconds = config.get("timeout_seconds", 3600)
     raw_blacklist = config.get("soft_blacklist", [])
     if not isinstance(raw_blacklist, list) or not all(
         isinstance(entry, dict) for entry in raw_blacklist
     ):
-        fail("pair.json: 'soft_blacklist' must be a list of objects")
+        raise PingpongError("pair.json: 'soft_blacklist' must be a list of objects")
     soft_blacklist: list[SoftBlacklistEntry] = []
     for entry in raw_blacklist:
         agent = entry.get("agent")
@@ -125,7 +129,7 @@ def load_agent_pair(config_path: Path) -> AgentPair:
             or not isinstance(model, str)
             or not isinstance(reason, str)
         ):
-            fail(
+            raise PingpongError(
                 "pair.json: each 'soft_blacklist' entry needs a non-empty "
                 "string 'agent' plus optional string 'model'/'reason'"
             )
@@ -135,16 +139,18 @@ def load_agent_pair(config_path: Path) -> AgentPair:
         or isinstance(max_passes, bool)
         or max_passes < 1
     ):
-        fail("pair.json: 'max_passes' must be a positive integer")
+        raise PingpongError("pair.json: 'max_passes' must be a positive integer")
     if (
         not isinstance(timeout_seconds, int)
         or isinstance(timeout_seconds, bool)
         or timeout_seconds < 1
     ):
-        fail("pair.json: 'timeout_seconds' must be a positive integer")
+        raise PingpongError("pair.json: 'timeout_seconds' must be a positive integer")
     worktree = config.get("worktree", "clean")
     if worktree not in WORKTREE_MODES:
-        fail(f"pair.json: 'worktree' must be one of {', '.join(WORKTREE_MODES)}")
+        raise PingpongError(
+            f"pair.json: 'worktree' must be one of {', '.join(WORKTREE_MODES)}"
+        )
     return AgentPair(
         [list(argv) for argv in agents],
         max_passes,
@@ -168,7 +174,7 @@ def git_run(
 def git_head_sha(cwd: Path | None = None) -> str:
     result = git_run(["rev-parse", "HEAD"], cwd=cwd)
     if result.returncode != 0:
-        fail(
+        raise PingpongError(
             "git rev-parse HEAD failed (run from inside a git repo): "
             f"{result.stderr.strip()}"
         )
@@ -183,13 +189,17 @@ def git_head_ref(cwd: Path | None = None) -> str:
         case 1:
             return "HEAD"
         case _:
-            fail(f"git symbolic-ref HEAD failed: {result.stderr.strip()}")
+            raise PingpongError(
+                f"git symbolic-ref HEAD failed: {result.stderr.strip()}"
+            )
 
 
 def git_parent_shas(sha: str, cwd: Path | None = None) -> list[str]:
     result = git_run(["rev-list", "--parents", "-n", "1", sha], cwd=cwd)
     if result.returncode != 0:
-        fail(f"git rev-list --parents failed for {sha}: {result.stderr.strip()}")
+        raise PingpongError(
+            f"git rev-list --parents failed for {sha}: {result.stderr.strip()}"
+        )
     parts = result.stdout.strip().split()
     return parts[1:]
 
@@ -197,14 +207,18 @@ def git_parent_shas(sha: str, cwd: Path | None = None) -> list[str]:
 def git_repo_root(cwd: Path | None = None) -> Path:
     result = git_run(["rev-parse", "--show-toplevel"], cwd=cwd)
     if result.returncode != 0:
-        fail(f"git rev-parse --show-toplevel failed: {result.stderr.strip()}")
+        raise PingpongError(
+            f"git rev-parse --show-toplevel failed: {result.stderr.strip()}"
+        )
     return Path(result.stdout.strip())
 
 
 def git_common_dir(cwd: Path | None = None) -> Path:
     result = git_run(["rev-parse", "--git-common-dir"], cwd=cwd)
     if result.returncode != 0:
-        fail(f"git rev-parse --git-common-dir failed: {result.stderr.strip()}")
+        raise PingpongError(
+            f"git rev-parse --git-common-dir failed: {result.stderr.strip()}"
+        )
     raw = Path(result.stdout.strip())
     base = cwd if cwd is not None else Path.cwd()
     return raw if raw.is_absolute() else (base / raw).resolve()
@@ -213,7 +227,7 @@ def git_common_dir(cwd: Path | None = None) -> Path:
 def git_checked_out_branches(cwd: Path | None = None) -> set[str]:
     result = git_run(["worktree", "list", "--porcelain"], cwd=cwd)
     if result.returncode != 0:
-        fail(f"git worktree list failed: {result.stderr.strip()}")
+        raise PingpongError(f"git worktree list failed: {result.stderr.strip()}")
     branches: set[str] = set()
     for line in result.stdout.splitlines():
         if line.startswith("branch "):
@@ -225,31 +239,27 @@ def format_ref_label(ref: str) -> str:
     return "HEAD (detached)" if ref == "HEAD" else ref
 
 
-def head_move_error(
-    previous_sha: str, new_sha: str, seen_tips: set[str], cwd: Path
-) -> str | None:
-    """Return why new_sha is not a new amend of previous_sha."""
+def validate_head_move(
+    previous_sha: str, new_sha: str, seen_tips: set[str], cwd: Path, context: str
+) -> None:
+    """Raise PingpongError if new_sha is not a new amend of previous_sha."""
     if new_sha in seen_tips:
-        return (
-            f"HEAD returned to previously seen {new_sha[:7]} "
+        raise PingpongError(
+            f"{context}: HEAD returned to previously seen {new_sha[:7]} "
             f"(expected a new amend of {previous_sha[:7]})"
         )
     if git_parent_shas(new_sha, cwd) != git_parent_shas(previous_sha, cwd):
-        return (
-            f"HEAD moved from {previous_sha[:7]} to {new_sha[:7]} with "
+        raise PingpongError(
+            f"{context}: HEAD moved from {previous_sha[:7]} to {new_sha[:7]} with "
             "different parents (expected amend of the same tip)"
         )
-    return None
 
 
-def read_worktree_head(worktree_path: Path) -> tuple[str, str] | None:
-    """Return (symbolic ref or 'HEAD', sha). None if HEAD cannot be read."""
-    ref_result = git_run(["symbolic-ref", "-q", "HEAD"], cwd=worktree_path)
-    sha_result = git_run(["rev-parse", "HEAD"], cwd=worktree_path)
-    if ref_result.returncode not in (0, 1) or sha_result.returncode != 0:
-        return None
-    ref = ref_result.stdout.strip() if ref_result.returncode == 0 else "HEAD"
-    return ref, sha_result.stdout.strip()
+def read_worktree_head(worktree_path: Path) -> tuple[str, str]:
+    """Return (symbolic ref or 'HEAD', sha)."""
+    ref = git_head_ref(worktree_path)
+    sha = git_head_sha(worktree_path)
+    return ref, sha
 
 
 def verify_expected_head(
@@ -258,30 +268,31 @@ def verify_expected_head(
     actual_ref = git_head_ref(cwd)
     actual_sha = git_head_sha(cwd)
     if actual_ref != expected_ref or actual_sha != expected_sha:
-        fail(
+        raise PingpongError(
             f"{context}: expected {expected_sha[:7]} on "
             f"{format_ref_label(expected_ref)}, found {actual_sha[:7]} on "
             f"{format_ref_label(actual_ref)}"
         )
 
 
-def _cow_destination_block_reason(dst: Path, worktree_root: Path) -> str | None:
+def _ensure_cow_destination_in_worktree(
+    dst: Path, worktree_root: Path, rel_label: str
+) -> None:
     root = worktree_root.resolve()
     try:
         candidate = dst.resolve()
-    except OSError:
-        return "path escapes worktree"
+    except OSError as error:
+        raise PingpongError(
+            f"CoW copy refused (path escapes worktree): {rel_label}"
+        ) from error
     if not candidate.is_relative_to(root):
-        return "path escapes worktree"
-    return None
+        raise PingpongError(f"CoW copy refused (path escapes worktree): {rel_label}")
 
 
 def _cow_copy_path(
     src: Path, dst: Path, worktree_root: Path, cp_flags: list[str], rel_label: str
 ) -> None:
-    reason = _cow_destination_block_reason(dst, worktree_root)
-    if reason is not None:
-        fail(f"CoW copy refused ({reason}): {rel_label}")
+    _ensure_cow_destination_in_worktree(dst, worktree_root, rel_label)
     if src.is_dir() and not src.is_symlink() and dst.is_dir() and not dst.is_symlink():
         for child in src.iterdir():
             _cow_copy_path(
@@ -295,18 +306,18 @@ def _cow_copy_path(
     # A symlink here would write through to its target. An existing path is
     # a tracked checkout file; do not drop the ignored source on the floor.
     if dst.exists() or dst.is_symlink():
-        fail(f"CoW copy refused (destination exists): {rel_label}")
+        raise PingpongError(f"CoW copy refused (destination exists): {rel_label}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    reason = _cow_destination_block_reason(dst, worktree_root)
-    if reason is not None:
-        fail(f"CoW copy refused ({reason}): {rel_label}")
+    _ensure_cow_destination_in_worktree(dst, worktree_root, rel_label)
     cp_result = subprocess.run(
         ["cp", *cp_flags, str(src), str(dst)],
         capture_output=True,
         text=True,
     )
     if cp_result.returncode != 0:
-        fail(f"CoW copy failed for {rel_label}: {cp_result.stderr.strip()}")
+        raise PingpongError(
+            f"CoW copy failed for {rel_label}: {cp_result.stderr.strip()}"
+        )
 
 
 def cow_clone_ignored_files(main_repo: Path, worktree_path: Path) -> None:
@@ -324,7 +335,7 @@ def cow_clone_ignored_files(main_repo: Path, worktree_path: Path) -> None:
         capture_output=True,
     )
     if result.returncode != 0:
-        fail(
+        raise PingpongError(
             "git ls-files (ignored) failed: "
             f"{result.stderr.decode('utf-8', errors='replace').strip()}"
         )
@@ -350,17 +361,19 @@ def create_temp_worktree(main_repo: Path, start_sha: str, mode: WorktreeMode) ->
         cwd=main_repo,
     )
     if result.returncode != 0:
-        cleanup_error = discard_temp_worktree(main_repo, worktree_path)
         detail = result.stderr.strip()
-        if cleanup_error:
+        try:
+            discard_temp_worktree(main_repo, worktree_path)
+        except PingpongError as cleanup_error:
             detail = f"{detail}; cleanup failed: {cleanup_error}"
-        fail(f"git worktree add failed: {detail}")
+        raise PingpongError(f"git worktree add failed: {detail}")
     if mode == "cow":
         try:
             cow_clone_ignored_files(main_repo, worktree_path)
         except BaseException:
-            cleanup_error = discard_temp_worktree(main_repo, worktree_path)
-            if cleanup_error:
+            try:
+                discard_temp_worktree(main_repo, worktree_path)
+            except PingpongError as cleanup_error:
                 print(
                     f"pingpong: cleanup failed: {cleanup_error}",
                     file=sys.stderr,
@@ -370,23 +383,18 @@ def create_temp_worktree(main_repo: Path, start_sha: str, mode: WorktreeMode) ->
     return worktree_path
 
 
-def remove_temp_worktree(main_repo: Path, worktree_path: Path) -> bool:
+def remove_temp_worktree(main_repo: Path, worktree_path: Path) -> None:
     result = git_run(
         ["worktree", "remove", str(worktree_path)],
         cwd=main_repo,
     )
-    if result.returncode == 0:
-        return True
-    print(
-        f"pingpong: could not remove worktree at {worktree_path}\n"
-        f"{result.stderr.strip()}",
-        file=sys.stderr,
-        flush=True,
-    )
-    return False
+    if result.returncode != 0:
+        raise PingpongError(
+            f"could not remove worktree at {worktree_path}\n{result.stderr.strip()}"
+        )
 
 
-def discard_temp_worktree(main_repo: Path, worktree_path: Path) -> str | None:
+def discard_temp_worktree(main_repo: Path, worktree_path: Path) -> None:
     # `git worktree add` can exit non-zero after it has already registered
     # the worktree (a failing post-checkout hook). remove --force drops that
     # registration; rmtree only covers the empty directory add never registered.
@@ -396,15 +404,16 @@ def discard_temp_worktree(main_repo: Path, worktree_path: Path) -> str | None:
             cwd=main_repo,
         )
         if result.returncode != 0:
-            return result.stderr.strip() or "git worktree remove --force failed"
-        return None
+            raise PingpongError(
+                result.stderr.strip() or "git worktree remove --force failed"
+            )
+        return
     try:
         shutil.rmtree(worktree_path)
     except FileNotFoundError:
-        return None
+        return
     except OSError as error:
-        return str(error)
-    return None
+        raise PingpongError(str(error)) from error
 
 
 def pingpong_ref_name(start_sha: str, end_sha: str) -> str:
@@ -412,16 +421,11 @@ def pingpong_ref_name(start_sha: str, end_sha: str) -> str:
     return f"refs/pingpong/{start_sha}-to-{end_sha}"
 
 
-def save_unlanded_ref(main_repo: Path, start_sha: str, end_sha: str) -> str | None:
+def save_unlanded_ref(main_repo: Path, start_sha: str, end_sha: str) -> str:
     ref_name = pingpong_ref_name(start_sha, end_sha)
     result = git_run(["update-ref", ref_name, end_sha], cwd=main_repo)
     if result.returncode != 0:
-        print(
-            f"pingpong: failed to save {ref_name}: {result.stderr.strip()}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
+        raise PingpongError(f"failed to save {ref_name}: {result.stderr.strip()}")
     return ref_name
 
 
@@ -453,8 +457,6 @@ def land_worktree_result(
                 )
             return f"landed on {start_ref} ({end_sha[:7]})"
     saved_ref = save_unlanded_ref(main_repo, start_sha, end_sha)
-    if saved_ref is None:
-        fail(f"failed to save pingpong ref for {end_sha[:7]}")
     current_result = git_run(["rev-parse", "--verify", start_ref], cwd=main_repo)
     if current_result.returncode == 0 and current_result.stdout.strip() == start_sha:
         return (
@@ -502,8 +504,10 @@ def run_agent_pass(
             bufsize=1,
             start_new_session=True,
         )
-    except FileNotFoundError:
-        fail(f"pass {pass_number}: agent command not found: {argv[0]}")
+    except FileNotFoundError as error:
+        raise PingpongError(
+            f"pass {pass_number}: agent command not found: {argv[0]}"
+        ) from error
     assert process.stdout is not None
     collected: list[str] = []
 
@@ -519,11 +523,13 @@ def run_agent_pass(
         reader.start()
         try:
             returncode = process.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             _kill_process_group(process)
             process.wait()
             reader.join(timeout=1)
-            fail(f"pass {pass_number} ({argv[0]}) timed out after {timeout_seconds}s")
+            raise PingpongError(
+                f"pass {pass_number} ({argv[0]}) timed out after {timeout_seconds}s"
+            ) from error
         # The agent may exit while an orphaned grandchild keeps its end of the
         # pipe open; bound the drain and tear the group down like the timeout
         # path does.
@@ -532,7 +538,7 @@ def run_agent_pass(
             _kill_process_group(process)
             reader.join(timeout=1)
             if reader.is_alive():
-                fail(
+                raise PingpongError(
                     f"pass {pass_number} ({argv[0]}) exited but stdout did not "
                     "close after process-group cleanup"
                 )
@@ -707,9 +713,9 @@ def output_needs_user_decision(output: str) -> bool:
     return NEED_USER_DECISION_RE.search(output) is not None
 
 
-def main() -> int:
+def _run() -> int:
     if os.environ.get("REVIEW_T_HEADLESS") == "1":
-        fail(
+        raise PingpongError(
             "refusing to start inside a headless pass (REVIEW_T_HEADLESS=1); "
             "the outer driver already owns ping-pong"
         )
@@ -764,21 +770,23 @@ def main() -> int:
             actual_ref = git_head_ref(work_cwd)
             head_sha = git_head_sha(work_cwd)
             if actual_ref != expected_ref:
-                fail(
+                raise PingpongError(
                     f"after pass {pass_number}: branch changed from "
                     f"{format_ref_label(expected_ref)} to "
                     f"{format_ref_label(actual_ref)}"
                 )
             if head_sha != expected_sha:
-                move_error = head_move_error(
-                    expected_sha, head_sha, seen_tips, work_cwd
+                validate_head_move(
+                    expected_sha,
+                    head_sha,
+                    seen_tips,
+                    work_cwd,
+                    f"after pass {pass_number}",
                 )
-                if move_error is not None:
-                    fail(f"after pass {pass_number}: {move_error}")
                 expected_sha = head_sha
                 seen_tips.add(head_sha)
             if returncode != 0:
-                fail(
+                raise PingpongError(
                     f"pass {pass_number} ({argv[0]}) exited with status "
                     f"{returncode}; ping-pong aborted"
                 )
@@ -813,10 +821,12 @@ def main() -> int:
     finally:
         if worktree_path is not None:
             if expected_sha != start_sha:
-                saved_ref = save_unlanded_ref(main_repo, start_sha, expected_sha)
-                if saved_ref is None:
+                try:
+                    saved_ref = save_unlanded_ref(main_repo, start_sha, expected_sha)
+                except PingpongError as error:
                     # Keep the worktree: it may be the only pointer to the tip.
-                    # Do not sys.exit here; that would mask the pass error.
+                    # Do not re-raise here; that would mask the pass error.
+                    print(f"pingpong: {error}", file=sys.stderr, flush=True)
                     print(
                         f"pingpong: kept worktree at {worktree_path}",
                         file=sys.stderr,
@@ -831,29 +841,18 @@ def main() -> int:
                         flush=True,
                     )
             if worktree_removed:
-                head = read_worktree_head(worktree_path)
-                if head is None:
+                try:
+                    actual_ref, actual_sha = read_worktree_head(worktree_path)
+                    if actual_ref != expected_ref or actual_sha != expected_sha:
+                        raise PingpongError(f"unexpected HEAD at {worktree_path}")
+                    remove_temp_worktree(main_repo, worktree_path)
+                except PingpongError as error:
                     print(
-                        "pingpong: kept worktree; could not read HEAD at "
-                        f"{worktree_path}",
+                        f"pingpong: kept worktree; {error}",
                         file=sys.stderr,
                         flush=True,
                     )
                     worktree_removed = False
-                else:
-                    actual_ref, actual_sha = head
-                    if actual_ref != expected_ref or actual_sha != expected_sha:
-                        print(
-                            "pingpong: kept worktree with unexpected HEAD at "
-                            f"{worktree_path}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        worktree_removed = False
-                    else:
-                        worktree_removed = remove_temp_worktree(
-                            main_repo, worktree_path
-                        )
     # Exit 2 is a pause, not a failed run: earlier passes may already have
     # amended. Land those when the temp worktree is gone so a rerun does not
     # start from the pre-review tip. A dirty kept worktree stays put.
@@ -877,6 +876,14 @@ def main() -> int:
     if not worktree_removed:
         return 1
     return 0 if clean_pass_found else 1
+
+
+def main() -> int:
+    try:
+        return _run()
+    except PingpongError as error:
+        print(f"pingpong: {error}", file=sys.stderr, flush=True)
+        return 1
 
 
 if __name__ == "__main__":
