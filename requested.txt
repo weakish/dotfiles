@@ -3,7 +3,7 @@ bat
 bat-extras
 bitwarden-cli
 borgbackup
-bpytop
+btop
 cmus
 deno
 eza

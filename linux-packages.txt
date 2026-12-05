@@ -3,6 +3,7 @@
 aria2
 bat
 bmake
+btop
 build-essential
 ca-certificates
 curl
