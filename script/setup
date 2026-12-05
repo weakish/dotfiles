@@ -78,12 +78,59 @@ install_mise() {
 	fi
 }
 
-# Pi needs Node 22.19+; mise installs the newest 22.x into its own data directory,
-# so the system Node is left alone. `mise install` does not record a config
-# request or replace an older 22, so upgrade the named 22 as well.
-install_node22() {
-	mise install node@22
-	mise upgrade --yes node@22
+# Pi needs Node 22.19+. --global writes ~/.config/mise/config.toml; without
+# it, mise use would drop a mise.toml into the directory setup was started
+# from. go@latest follows the current stable release. The later `mise upgrade`
+# only moves tools this config requests.
+install_mise_dev_tools() {
+	mise use --global --yes node@22 go@latest </dev/null
+}
+
+# Shims dispatch by argv0, so the link stays valid when mise upgrades the
+# tool. Linking the whole shim directory would also expose other mise tools.
+link_mise_shims() {
+	shim_dir=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}/shims
+	mkdir -p "$HOME/.local/bin"
+	for cmd in "$@"; do
+		if [ ! -x "$shim_dir/$cmd" ]; then
+			echo "mise installed $cmd, but $shim_dir/$cmd is missing or not executable." >&2
+			exit 1
+		fi
+		link=$HOME/.local/bin/$cmd
+		if [ -d "$link" ] || { [ -e "$link" ] && [ ! -L "$link" ]; }; then
+			echo "Cannot link $cmd: $link is a directory or an existing non-symlink." >&2
+			exit 1
+		fi
+		ln -sf "$shim_dir/$cmd" "$link"
+		if ! PATH="$HOME/.local/bin:$PATH" command -v "$cmd" >/dev/null 2>&1; then
+			echo "mise installed $cmd, but $cmd is not on PATH." >&2
+			exit 1
+		fi
+	done
+}
+
+# The installer defaults to latest stable and, with -y or a tty, rewrites
+# the shell rc. CI=1 skips that. DENO_INSTALL puts the binary in ~/.local/bin.
+# `deno upgrade lts` then stays on the LTS line deno.lock files are built with.
+# Cloudflare is sunsetting Deno, so this may be removed in the future.
+install_deno() {
+	deno=$HOME/.local/bin/deno
+	if [ -d "$deno" ]; then
+		echo "Cannot install Deno: $deno is a directory." >&2
+		exit 1
+	fi
+	if [ ! -x "$deno" ]; then
+		mkdir -p "$HOME/.local/bin"
+		installer=$(mktemp)
+		curl -fsSL https://deno.land/install.sh -o "$installer"
+		CI=1 DENO_INSTALL="$HOME/.local" setsid -w sh "$installer" </dev/null
+		rm -f "$installer"
+	fi
+	if [ ! -x "$deno" ]; then
+		echo "Deno was installed, but $deno is missing or not executable." >&2
+		exit 1
+	fi
+	"$deno" upgrade lts </dev/null
 }
 
 # Pi runs on mise's Node 22; the installer drops a shim in ~/.local/bin.
@@ -224,6 +271,173 @@ install_bun() {
 	fi
 }
 
+# /etc/os-release values may be double-quoted. Return the field with quotes removed.
+os_release_field() {
+	field=$1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case $line in
+			"$field"=*)
+				value=${line#"$field"=}
+				value=${value#\"}
+				value=${value%\"}
+				printf '%s\n' "$value"
+				return 0
+				;;
+		esac
+	done </etc/os-release
+	return 1
+}
+
+# Swiftly matches ID and VERSION_ID against its own platform list. Devuan's
+# ID is devuan and its VERSION_ID is the Devuan release (Excalibur is 6), so
+# use the Debian major in /etc/debian_version. The name is Swiftly's --platform
+# value (debian13, ubuntu24.04), which also selects the package list below.
+swiftly_platform() {
+	id=$(os_release_field ID) || return 1
+	version=$(os_release_field VERSION_ID) || return 1
+	case $id in
+		devuan)
+			id=debian
+			version=$(cut -d. -f1 /etc/debian_version) || return 1
+			;;
+	esac
+	case $id:$version in
+		debian:12) printf '%s\n' debian12 ;;
+		debian:13) printf '%s\n' debian13 ;;
+		ubuntu:22.04) printf '%s\n' ubuntu22.04 ;;
+		ubuntu:24.04) printf '%s\n' ubuntu24.04 ;;
+		ubuntu:26.04) printf '%s\n' ubuntu26.04 ;;
+		*)
+			echo "Swiftly has no toolchain for $id $version." >&2
+			return 1
+			;;
+	esac
+}
+
+# Package names are the ones Swiftly checks with dpkg before it will use a
+# toolchain. A missing one makes `swiftly update` fail after the download.
+install_swift_packages() {
+	case $1 in
+		debian12)
+			apt_install binutils gcc git gpg libcurl4-openssl-dev libedit-dev \
+				libicu-dev libncurses-dev libpython3-dev libsqlite3-dev \
+				libstdc++-12-dev libxml2-dev pkg-config tzdata unzip uuid-dev zip
+			;;
+		debian13)
+			apt_install binutils binutils-gold gcc git gpg libcurl4-openssl-dev \
+				libedit-dev libicu-dev libncurses-dev libpython3-dev \
+				libsqlite3-dev libstdc++-14-dev libxml2-dev pkg-config tzdata \
+				unzip uuid-dev zip
+			;;
+		ubuntu22.04)
+			apt_install binutils gcc git gnupg2 libc6-dev libcurl4-openssl-dev \
+				libedit2 libgcc-11-dev libpython3-dev libsqlite3-0 \
+				libstdc++-11-dev libxml2-dev libz3-dev pkg-config python3-lldb-13 \
+				tzdata unzip zip zlib1g-dev
+			;;
+		ubuntu24.04)
+			apt_install binutils gcc git gnupg2 libc6-dev libcurl4-openssl-dev \
+				libedit2 libgcc-13-dev libncurses-dev libpython3-dev libsqlite3-0 \
+				libstdc++-13-dev libxml2-dev libz3-dev pkg-config tzdata unzip zip \
+				zlib1g-dev
+			;;
+		ubuntu26.04)
+			apt_install binutils binutils-gold gcc git gnupg2 libc6-dev \
+				libcurl4-openssl-dev libedit2 libgcc-15-dev libncurses-dev \
+				libpython3-dev libsqlite3-0 libstdc++-15-dev libxml2-dev \
+				libz3-dev pkg-config tzdata unzip zip zlib1g-dev
+			;;
+		*)
+			echo "No Swift package list for $1." >&2
+			exit 1
+			;;
+	esac
+}
+
+# Link only the Swift commands. Swiftly's bin directory also proxies clang and lldb,
+# and putting that directory on PATH would shadow the system compilers.
+# ~/.local/bin is already on PATH in the default Debian profile.
+link_swift_commands() {
+	proxy_dir=$(cd "$1" && pwd -P)
+	launcher_dir=$HOME/.local/bin
+	mkdir -p "$launcher_dir"
+	launcher_dir=$(cd "$launcher_dir" && pwd -P)
+	for cmd in swiftly swift swiftc; do
+		if [ ! -f "$proxy_dir/$cmd" ] || [ ! -x "$proxy_dir/$cmd" ]; then
+			echo "Swift was installed, but $proxy_dir/$cmd is missing or not executable." >&2
+			exit 1
+		fi
+		if [ "$launcher_dir" = "$proxy_dir" ]; then
+			continue
+		fi
+		link=$launcher_dir/$cmd
+		if [ -d "$link" ] || { [ -e "$link" ] && [ ! -L "$link" ]; }; then
+			echo "Cannot link Swift: $link is a directory or an existing non-symlink." >&2
+			exit 1
+		fi
+		ln -sf "$proxy_dir/$cmd" "$link"
+	done
+}
+
+# Swift.org ships no apt repository. Swiftly installs the latest stable
+# toolchain and checks its signature. --no-modify-profile keeps it from
+# appending a source line to the login shell rc. A later run updates the
+# installed stable release to the newest one (`swiftly update latest`).
+install_swift() (
+	platform=$(swiftly_platform) || exit 1
+	install_swift_packages "$platform"
+	bindir=${SWIFTLY_BIN_DIR-$HOME/.local/share/swiftly/bin}
+	swiftly=$bindir/swiftly
+
+	# Selecting a toolchain can write .swift-version in a project directory.
+	# Use a scratch directory outside the dotfiles checkout.
+	dir=$(mktemp -d /tmp/dotfiles-swiftly.XXXXXX)
+	trap 'rm -rf "$dir"' 0
+	cd "$dir"
+
+	if [ ! -x "$swiftly" ]; then
+		arch=$(uname -m)
+		curl -fsSL "https://download.swift.org/swiftly/linux/swiftly-$arch.tar.gz" -o swiftly.tar.gz
+		tar -xzf swiftly.tar.gz
+		setsid -w ./swiftly init --assume-yes --no-modify-profile \
+			--quiet-shell-followup --platform "$platform" --skip-install </dev/null
+	fi
+
+	installed=$("$swiftly" list latest --format json </dev/null)
+	stable_count=$(printf '%s\n' "$installed" | jq -er '.toolchains | arrays | length')
+	if [ "$stable_count" -eq 0 ]; then
+		"$swiftly" install latest --assume-yes </dev/null
+	else
+		"$swiftly" update latest --assume-yes </dev/null
+	fi
+	link_swift_commands "$bindir"
+)
+
+# Debian freezes yt-dlp for the release, and that build stops working as
+# sites change. pipx tracks the current PyPI release. The default extra is
+# the documented pip install. Upgrade replays the spec recorded at install
+# time, so a venv created without it stays bare until a forced reinstall.
+install_yt_dlp() {
+	yt_dlp_spec='yt-dlp[default]'
+	if dpkg-query -W -f='${Status}' yt-dlp 2>/dev/null | grep -q 'install ok installed'; then
+		apt_get remove --yes yt-dlp
+	fi
+	pipx_home=$(pipx environment --value PIPX_HOME)
+	pipx_bin_dir=$(pipx environment --value PIPX_BIN_DIR)
+	yt_dlp_meta=$pipx_home/venvs/yt-dlp/pipx_metadata.json
+	# pipx writes package_or_url with Python json.dump's default separators.
+	if [ -f "$yt_dlp_meta" ] &&
+		grep -F -q '"package_or_url": "'"$yt_dlp_spec"'"' "$yt_dlp_meta"; then
+		pipx upgrade yt-dlp
+	else
+		pipx install --force "$yt_dlp_spec"
+	fi
+	if [ ! -x "$pipx_bin_dir/yt-dlp" ]; then
+		echo "yt-dlp was installed, but $pipx_bin_dir/yt-dlp is missing or not executable." >&2
+		exit 1
+	fi
+}
+
 # Native installer (npm is deprecated). Bash-only; setsid keeps it off /dev/tty.
 # Binary lands in ~/.local/bin; run `claude` later to sign in.
 install_claude() {
@@ -338,6 +552,32 @@ setup_macos() {
 	fi
 }
 
+# Debian installs this package's binary as batcat. The default ~/.profile
+# adds ~/.local/bin at login when the directory exists.
+link_batcat_as_bat() {
+	if ! batcat=$(command -v batcat); then
+		return 0
+	fi
+	if PATH="$PATH:$HOME/.local/bin" command -v bat >/dev/null 2>&1; then
+		return 0
+	fi
+	case "$batcat" in
+		/*) ;;
+		*) batcat="$PWD/$batcat" ;;
+	esac
+	link="$HOME/.local/bin/bat"
+	mkdir -p "$HOME/.local/bin"
+	if [ -d "$link" ] || { [ -e "$link" ] && [ ! -L "$link" ]; }; then
+		echo "Cannot link bat: $link is a directory or an existing non-symlink." >&2
+		exit 1
+	fi
+	ln -sf "$batcat" "$link"
+	if [ ! -f "$link" ] || [ ! -x "$link" ]; then
+		echo "batcat is installed, but $link is not a working command." >&2
+		exit 1
+	fi
+}
+
 setup_linux() {
 	if ! command -v apt-get >/dev/null 2>&1; then
 		echo "Unsupported Linux distribution: no apt-get (need Debian or Ubuntu)." >&2
@@ -355,11 +595,16 @@ setup_linux() {
 		set -- "$@" "$package"
 	done <linux-packages.txt
 	apt_install "$@"
+	link_batcat_as_bat
+	install_yt_dlp
 	install_mise
-	install_node22
+	install_mise_dev_tools
 	# Config-requested tools only; stays inside their ranges (not inactive installs).
 	mise upgrade --yes
+	link_mise_shims node npm npx go gofmt
+	install_deno
 	install_bun
+	install_swift
 	install_pi
 	install_pi_packages
 	install_codex

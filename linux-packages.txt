@@ -1,11 +1,16 @@
 # Debian/Ubuntu packages for a minimal headless dev VM.
 
+aria2
+bat
+bmake
 build-essential
 ca-certificates
 curl
 extrepo
+ffmpeg
 git
 gnupg
+imagemagick
 jq
 less
 openssh-client
@@ -15,7 +20,10 @@ python3-doit
 python3-pip
 python3-venv
 ripgrep
+shellcheck
+shfmt
 sudo
+tig
 unzip
 vim
 wget
