@@ -465,6 +465,8 @@ run_bash_installer() (
 
 # Keep Grok's installer and updater in their native directory; link its
 # launchers into ~/.local/bin ourselves.
+# TODO: may switch to the unified CLI (https://x.ai/cli/unified/install.sh).
+# The classic CLI from https://x.ai/cli/install.sh is still supported.
 install_grok() {
 	grok_dir="$HOME/.grok/bin"
 	grok_bin="$grok_dir/grok"
@@ -472,11 +474,21 @@ install_grok() {
 	if [ -f "$grok_bin" ] && [ -x "$grok_bin" ]; then
 		report=$(PATH="$grok_path" "$grok_bin" update --check --json </dev/null)
 		node_path=$(pi_search_path)
+		# Cursor's grok-switch.json makes this check exit 0 with an error
+		# string. Grok is already installed; Cursor owns its updates.
 		available=$(PATH="$node_path:$PATH" node -e '
 const report = JSON.parse(process.argv[1]);
-if (report.error) {
+const cursorManagesGrok =
+	typeof report.error === "string" &&
+	report.error.includes("Cursor CLI manages Grok");
+if (report.error && !cursorManagesGrok) {
 	console.error(report.error);
 	process.exit(1);
+}
+if (cursorManagesGrok) {
+	console.error(report.error);
+	process.stdout.write("no");
+	process.exit(0);
 }
 if (typeof report.updateAvailable !== "boolean") {
 	console.error("grok update --check did not report updateAvailable");
