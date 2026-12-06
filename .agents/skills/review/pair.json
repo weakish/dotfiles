@@ -1,7 +1,7 @@
 {
   "agents": [
-    ["codex", "exec", "--model", "gpt-6.1-terra", "-c", "model_reasoning_effort=\"high\"", "--yolo", "--trust", "t"],
-    ["grok", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "-p", "t"]
+    ["codex", "exec", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"medium\"", "--yolo", "--trust", "use the review skill: t"],
+    ["agy", "--model", "gemini-4-hydrogen", "--effort", "high", "--dangerously-skip-permissions", "-p", "use the review skill: t"]
   ],
   "max_passes": 12,
   "timeout_seconds": 3600,
@@ -13,6 +13,7 @@
     {"agent": "pi", "model": "beam-free-high"},
     {"agent": "pi", "model": "nemotron-3.5-super-vl", "reason": "replace (should preserve) original Assisted-by line with openrouter/auto (should use actual model returned in the openrouter response) when squashing commits"},
     {"agent": "codex", "model": "gpt-6-luna-low", "reason": "when asked to add codex to a configuration file, blindly copy flags unavailable in codex from the agy entry"},
-    {"agent": "codex", "model": "gpt-6.1-terra-medium"}
+    {"agent": "codex", "model": "gpt-6.1-terra-medium"},
+    {"agent": "grok", "model": "grok-4.7-high"}
   ]
 }

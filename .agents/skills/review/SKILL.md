@@ -9,9 +9,9 @@ description: >-
   agents and models in `pair.json`; stop if a matching pane is busy; otherwise
   run the headless driver on `HEAD`. Never split or start a pane. After a pane
   handoff, do not wait.
-  They prompt this pane with `t` after their own tree amend until either side
-  has no tree findings. Headless passes use `REVIEW_T_HEADLESS=1` (see
-  Headless ping-pong).
+  They prompt this pane with `use the review skill: t` after their own tree
+  amend until either side has no tree findings. Headless passes use
+  `REVIEW_T_HEADLESS=1` (see Headless ping-pong).
   `review-and-fix` / polish the tip still lands a new follow-up commit
   when there are tree findings. `pingpong`, optionally with a task, implements
   the task, commits it, then runs the headless `t` driver.
@@ -32,7 +32,7 @@ Any of these invoke this skill. After a lettered report, how to parse `y` / `all
 |-------|-------------------|
 | `r` | `HEAD` — report with letter labels; **wait** (do not fix yet) |
 | `r <sha-or-ref>` | that commit — report; **wait** (`r HEAD` ok) |
-| `t` | `HEAD` (the tip) — check [Soft blacklist](#soft-blacklist) first, then report, then [Bare t](#bare-t) (amend when allowed; if blocked, keep the report and stop with no edits). After a **tree** amend, [Ping-pong](#ping-pong) (hand off to a matching idle pane and do not wait; stop if a matching pane is busy; otherwise run the driver and report it) |
+| `t`, `use the review skill: t` | `HEAD` (the tip) — check [Soft blacklist](#soft-blacklist) first, then report, then [Bare t](#bare-t) (amend when allowed; if blocked, keep the report and stop with no edits). After a **tree** amend, [Ping-pong](#ping-pong) (hand off to a matching idle pane and do not wait; stop if a matching pane is busy; otherwise run the driver and report it) |
 | message that is **only** a SHA / short SHA / ref | that commit — report; **wait** |
 | `review <sha-or-ref>`, run the review skill | named or `HEAD` — report; **wait** |
 | `review-and-fix`, `review and fix`, polish the tip | named or `HEAD` — report, then fix **all** tree items in the same turn (same as `all`); land a **new** follow-up commit when there are tree findings (not amend) |
@@ -197,7 +197,7 @@ Cross-prefix numbered ranges (e.g. `d3-g4`) are **not** supported — ask the us
 
 - Selection matching is **case-insensitive** (`B,d` = `b,D` = findings marked `B`/`b` and `D`/`d`). Mark case in the report still encodes recommendation.
 - Ignore spaces around commas and hyphens.
-- **Parse order:** keyword forms first (`t`, `pingpong`, `y`, bare `fix`, `fix y`, `help`, `h B,d`, `all`, …). Bare `t` is always a new review of `HEAD` ([Bare t](#bare-t)), never a label selection; `pingpong` is the implementation shortcut ([Pingpong keyword](#pingpong-keyword)), never a label selection. The phrase **polish the tip** is the `review-and-fix` path (new commit), not `t`. Reserved-letter **pause** (below) applies only when a reserved letter is a **label** token in a list or scoped argument (e.g. `b,h,d`, `help h`), not when it is consumed as part of a keyword form (including bare `fix` / bare `t`).
+- **Parse order:** keyword forms first (`t`, `use the review skill: t`, `pingpong`, `y`, bare `fix`, `fix y`, `help`, `h B,d`, `all`, …). Bare `t` (including `use the review skill: t`) is always a new review of `HEAD` ([Bare t](#bare-t)), never a label selection; `pingpong` is the implementation shortcut ([Pingpong keyword](#pingpong-keyword)), never a label selection. The phrase **polish the tip** is the `review-and-fix` path (new commit), not `t`. Reserved-letter **pause** (below) applies only when a reserved letter is a **label** token in a list or scoped argument (e.g. `b,h,d`, `help h`), not when it is consumed as part of a keyword form (including bare `fix` / bare `t`).
 - No prior lettered report in session: say so; do not invent findings.
 - `yes`, `y`, `continue`, `c`, bare `fix` (`fix` prefix optional on the others): every **recommended** tree finding (uppercase marks only). Bare `fix` (message is **only** this word) is the same as `y`. If none are recommended, say so and do not fix.
 - `h`, `help` (message is **only** this word): explain **more detail** on **every** tree finding (upper and lower marks) — do **not** fix; then wait for selection as after the original report. If there are no tree findings, say so.
@@ -242,7 +242,7 @@ If `REVIEW_T_HEADLESS=1` is set, skip this check (the human already confirmed be
 
 ### Bare t
 
-Bare `t` always targets `HEAD`. In the same turn: check [Soft blacklist](#soft-blacklist) first, then amend guards; report (hygiene header per [Report, then fix](#report-then-fix)); if amend is allowed, fix **every** tree finding (upper and lower), **apply message hygiene**, then **amend** into `HEAD` when there is work (not a new follow-up commit). After a **tree** amend, [Ping-pong](#ping-pong). The design-choice pause in [Report, then fix](#report-then-fix) still applies (ask — do not guess; no amend and no handoff until the user replies). The phrase **polish the tip** does not use this path.
+Bare `t` (or `use the review skill: t`) always targets `HEAD`. In the same turn: check [Soft blacklist](#soft-blacklist) first, then amend guards; report (hygiene header per [Report, then fix](#report-then-fix)); if amend is allowed, fix **every** tree finding (upper and lower), **apply message hygiene**, then **amend** into `HEAD` when there is work (not a new follow-up commit). After a **tree** amend, [Ping-pong](#ping-pong). The design-choice pause in [Report, then fix](#report-then-fix) still applies (ask — do not guess; no amend and no handoff until the user replies). The phrase **polish the tip** does not use this path.
 
 **Amend is allowed only if all of:**
 
@@ -300,13 +300,13 @@ If `REVIEW_T_HEADLESS=1` is set, skip this whole section (no pane reuse, no driv
 - Pane: agent from `herdr pane current --current` / `herdr agent list`. Use the same model and effort parsing on the pane’s foreground argv (`herdr pane process-info --pane <id>` → `foreground_processes[].argv`, taking the entry whose `name` matches the pane agent). Compare the resulting model identities for equality. A pane whose model is not visible does not match an entry that specifies a model.
 - Among the matching panes, take the first `idle` or `done` one (Herdr reports `done` for the same idle state once unseen background work finishes). If panes match but none is `idle` or `done` (for example `working`, `blocked`, or `unknown`), stop after this pass: do not prompt them and do not run the driver, since a second agent would edit the same tip concurrently. Say which pane is busy.
 
-When matched: `herdr agent prompt <pane_id> t` (no `--wait`), say which pane you handed off to, then end the turn.
+When matched: `herdr agent prompt <pane_id> 'use the review skill: t'` (no `--wait`), say which pane you handed off to, then end the turn.
 
 Require `HERDR_ENV=1`; without it there is no pane to reuse. Follow [herdr](../herdr/SKILL.md) for CLI and IDs. If a Herdr command fails, report the error and stop — do not claim a handoff.
 
 **Otherwise — no pane matches (not in Herdr, no other agent pane in this tab+cwd, or the pair does not match any) — run the driver on `HEAD`:** the [Pingpong keyword](#pingpong-keyword) path with no task (it checks the soft blacklist, then the amend guards, then runs the command in [Headless ping-pong](#headless-ping-pong)). Report its hash chain and exit code; on exit 2, land a saved tip (step 5) before relaying the `Need user decision.` questions.
 
-After a pane handoff, the next pass on that pane is a later `t` (from them after their tree amend, or from the user). If they have no tree findings, they stop in their pane and do not prompt you. Do not stay `working` to observe that.
+After a pane handoff, the next pass on that pane is a later `use the review skill: t` (from them after their tree amend) or `t` (from the user). If they have no tree findings, they stop in their pane and do not prompt you. Do not stay `working` to observe that.
 
 Stop without handoff or driver when **this** pass has **no tree findings** (clean, or hygiene-only amend only).
 
@@ -318,7 +318,7 @@ Use when there is no Herdr, when no pane matches the pair, or when you prefer an
 
 Setup: edit `pair.json` next to this skill (tracked in git; a missing or invalid config is a hard error). Schema:
 
-- `agents` — a list of exactly two argv lists. Each is the full non-interactive invocation, with the `t` prompt as the final argument, e.g. `["grok", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "-p", "t"]`. Permission bypass is required (nobody is there to approve prompts).
+- `agents` — a list of exactly two argv lists. Each is the full non-interactive invocation, with `"use the review skill: t"` as the final argument, e.g. `["grok", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "-p", "use the review skill: t"]`. Permission bypass is required (nobody is there to approve prompts).
 - `max_passes` — cap on agent passes (default `12`). A pass is one agent run; passes alternate A then B, starting with A.
 - `timeout_seconds` — per-pass timeout (default `3600`).
 - `worktree` — optional isolation mode (default `"clean"`):

@@ -4,9 +4,9 @@
 Run from the repo to review:  python3 <skill-dir>/pingpong.py
 
 Config lives in pair.json next to this script (tracked in git) —
-two agent argv lists whose final argument is the `t` prompt, plus
-max_passes, timeout_seconds, an optional soft_blacklist, and an optional
-worktree mode ("clean" default, "cow", or "none").
+two agent argv lists whose final argument is the `use the review skill: t`
+prompt, plus max_passes, timeout_seconds, an optional soft_blacklist, and an
+optional worktree mode ("clean" default, "cow", or "none").
 A soft_blacklist match is a warning; the driver continues.
 
 Alternates agent A/B, starting with A, for up to max_passes passes.
@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -45,6 +46,7 @@ WORKTREE_MODES: tuple[WorktreeMode, ...] = ("clean", "cow", "none")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "pair.json"
+REVIEW_T_PROMPT = "use the review skill: t"
 
 
 def stop_marker_line_re(phrase: str) -> re.Pattern[str]:
@@ -107,9 +109,9 @@ def load_agent_pair(config_path: Path) -> AgentPair:
         raise PingpongError(
             "pair.json: 'agents' must be a list of two non-empty argv lists"
         )
-    if any(argv[-1] != "t" for argv in agents):
+    if any(argv[-1] != REVIEW_T_PROMPT for argv in agents):
         raise PingpongError(
-            "pair.json: each agent argv must end with the bare 't' prompt"
+            f"pair.json: each agent argv must end with {REVIEW_T_PROMPT!r}"
         )
     max_passes = config.get("max_passes", 12)
     timeout_seconds = config.get("timeout_seconds", 3600)
@@ -494,7 +496,7 @@ def run_agent_pass(
     try:
         process = subprocess.Popen(
             argv,
-            # Codex exec appends piped stdin to the bare `t` prompt.
+            # Codex exec appends piped stdin to the review prompt.
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -756,7 +758,7 @@ def _run() -> int:
             )
             argv = agents[(pass_number - 1) % 2]
             side = "A" if pass_number % 2 == 1 else "B"
-            label = f"[{side}] {' '.join(argv)}"
+            label = f"[{side}] {shlex.join(argv)}"
             print(f"\n== pass {pass_number}/{max_passes} {label}", flush=True)
             returncode, output = run_agent_pass(
                 argv,
