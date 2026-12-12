@@ -5,6 +5,7 @@ import sys
 if sys.version_info < (3, 10):
     raise Exception("Python 3.10 or higher is required.")
 
+import os
 import shutil
 import stat
 import subprocess
@@ -14,7 +15,24 @@ from typing import TypeAlias
 
 from myconfig import user
 
-DOIT_CONFIG = {"action_string_formatting": "both"}
+
+def doit_state_db_path() -> str:
+    xdg_state_home = os.environ.get("XDG_STATE_HOME")
+    if xdg_state_home and Path(xdg_state_home).is_absolute():
+        state_home = Path(xdg_state_home)
+    else:
+        state_home = Path.home() / ".local" / "state"
+    db_path = state_home / "dotfiles" / "doit.db"
+    # doit's sqlite3 backend does not create missing parent directories.
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return str(db_path)
+
+
+DOIT_CONFIG = {
+    "action_string_formatting": "both",
+    "backend": "sqlite3",
+    "dep_file": doit_state_db_path(),
+}
 
 DoItTask: TypeAlias = dict[str, Sequence[str | Path | Callable]]
 
