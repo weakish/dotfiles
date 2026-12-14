@@ -373,7 +373,18 @@ main() {
 	cp -n myconfig.example.py myconfig.py || echo "myconfig.py existed, will use it"
 	case "$(uname -s)" in
 		Darwin) setup_macos ;;
-		Linux) setup_linux ;;
+		Linux)
+			if [ -n "${CODEX_ENVIRONMENT_ID:-}" ]; then
+				if [ ! -w "$HOME" ]; then
+					echo "Codex Cloud setup needs a writable HOME. Run outside the workspace sandbox." >&2
+					exit 1
+				fi
+				# Codex Cloud supplies uv and Python but no root access.
+				uv run --no-project --with 'doit>=0.37' python -m doit
+				return
+			fi
+			setup_linux
+			;;
 		*)
 			echo "Unsupported operating system: $(uname -s)" >&2
 			exit 1
