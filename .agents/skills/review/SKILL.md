@@ -6,9 +6,9 @@ description: >-
   `h`/`help`). Bare `t` amends HEAD when amend is allowed and there is
   work (tree fixes and/or message hygiene). After a tree amend, reuse an idle
   agent pane in the same Herdr tab and cwd only when both panes match the
-  agents and models in `pair.json`; stop if a matching pane is busy; otherwise
-  run the headless driver on `HEAD`. Never split or start a pane. After a pane
-  handoff, do not wait.
+  currently active agents and models resolved from `pair.json`; stop if a
+  matching pane is busy; otherwise run the headless driver on `HEAD`. Never
+  split or start a pane. After a pane handoff, do not wait.
   They prompt this pane with `use the review skill: t` after their own tree
   amend until either side has no tree findings. Headless passes use
   `REVIEW_T_HEADLESS=1` (see Headless ping-pong).
@@ -237,8 +237,8 @@ If `REVIEW_T_HEADLESS=1` is set, skip this check (the human already confirmed be
 
 - Config: `soft_blacklist` in `pair.json` (same file fallback as [Ping-pong](#ping-pong): repo-local first, otherwise `~/.agents/skills/review/pair.json`). A missing key means no blacklist.
 - Entry: `{"agent": "<command name>", "model": "<model flag value, optional>", "reason": "<optional>"}`. `agent` is required; an absent or empty `model` matches any model for that agent.
-- Matching reuses the [Ping-pong](#ping-pong) identity rules: agent is the command name (compare case-insensitively), model is the value after `-m` / `--model` (including `--model=` and attached Codex `-m...` / `-m=...`), folded with `--effort` / `--reasoning-effort` (or `-c` / `--config` `model_reasoning_effort=<level>`, including `--config=` / `-c=` and attached Codex `-c...`). An explicit effort replaces an existing effort suffix. Ignore arguments after a standalone `--`. After lowercasing, stripping parentheses, treating `_`/whitespace as hyphens, and dropping any provider prefix (up to the last `/`) and trailing `:tag` suffix: if both entry and candidate specify an effort level (`none`/`off`/`minimal` < `low` < `medium` < `high` < `xhigh`/`extra-high` < `max`), strip those suffixes and match the bases exactly or as a hyphen-separated prefix, then match when the candidate's effort is less than or equal to the entry's (e.g. `gemini-3.8-flash-medium` matches `gemini-3.8-flash-low` and `...-medium`, not `...-high`). Otherwise models match exactly or as a hyphen-separated prefix.
-- Check both sides: the current pane's own agent+model (from `herdr pane current --current` / `herdr agent list` plus the foreground argv; skip the self check when not in Herdr; when the model is not visible, skip entries that specify a model) and each agent argv in `pair.json`. A match on either side triggers the warning.
+- Matching reuses the [Ping-pong](#ping-pong) identity rules: agent is the command name (compare case-insensitively), model is the value after `-m` / `--model` (including `--model=` and attached Codex `-m...` / `-m=...`), folded with `--effort` / `--reasoning-effort` / `--thinking` (or `-c` / `--config` `model_reasoning_effort=<level>`, including `--config=` / `-c=` and attached Codex `-c...`). An explicit effort replaces an existing effort suffix. Ignore arguments after a standalone `--`. After lowercasing, stripping parentheses, treating `_`/whitespace as hyphens, and dropping any provider prefix (up to the last `/`) and trailing `:tag` suffix: if both entry and candidate specify an effort level (`none`/`off`/`minimal` < `low` < `medium` < `high` < `xhigh`/`extra-high` < `max`), strip those suffixes and match the bases exactly or as a hyphen-separated prefix, then match when the candidate's effort is less than or equal to the entry's (e.g. `gemini-3.8-flash-medium` matches `gemini-3.8-flash-low` and `...-medium`, not `...-high`). Otherwise models match exactly or as a hyphen-separated prefix.
+- Check both sides: the current pane's own agent+model (from `herdr pane current --current` / `herdr agent list` plus the foreground argv; skip the self check when not in Herdr; when the model is not visible, skip entries that specify a model) and the currently active pair resolved by `python3 <skill-dir>/pingpong.py --resolve-pair` (using the repo-local `.agents/skills/review/pair.json` when it exists, otherwise `~/.agents/skills/review/pair.json`; pass `--config <path>` if needed). A match on either side triggers the warning.
 
 ### Bare t
 
@@ -293,10 +293,10 @@ If `REVIEW_T_HEADLESS=1` is set, skip this whole section (no pane reuse, no driv
 
 **Never split a pane or start an agent in a pane.** Reuse an existing pane at most.
 
-**Reuse** another agent pane in this tab, same cwd (`herdr agent list`: same `tab_id` as `$HERDR_TAB_ID`, same `cwd`, different `pane_id`), only when the current pane and that pane match two different entries in `pair.json` (one each, same agent and model, in either order):
+**Reuse** another agent pane in this tab, same cwd (`herdr agent list`: same `tab_id` as `$HERDR_TAB_ID`, same `cwd`, different `pane_id`), only when the current pane and that pane strictly match the two currently active entries resolved from `pair.json` (one each, same agent and model, in either order; do not match an inactive peak/off-peak variant):
 
-- Pair file: `.agents/skills/review/pair.json` in the repo, otherwise `~/.agents/skills/review/pair.json`.
-- Entry: agent is the command name. Read the model and effort with `agent_identity` in `pingpong.py`, using the option forms in [Soft blacklist](#soft-blacklist).
+- Pair resolution: run `python3 .agents/skills/review/pingpong.py --resolve-pair` in the repo when `.agents/skills/review/pair.json` exists, otherwise `python3 ~/.agents/skills/review/pingpong.py --resolve-pair` (pass `--config <path>` if needed).
+- Entry: use the resolved `agent` and `model` from `--resolve-pair` (which applies `agent_identity` in `pingpong.py`, using the option forms in [Soft blacklist](#soft-blacklist)).
 - Pane: agent from `herdr pane current --current` / `herdr agent list`. Use the same model and effort parsing on the pane’s foreground argv (`herdr pane process-info --pane <id>` → `foreground_processes[].argv`, taking the entry whose `name` matches the pane agent). Compare the resulting model identities for equality. A pane whose model is not visible does not match an entry that specifies a model.
 - Among the matching panes, take the first `idle` or `done` one (Herdr reports `done` for the same idle state once unseen background work finishes). If panes match but none is `idle` or `done` (for example `working`, `blocked`, or `unknown`), stop after this pass: do not prompt them and do not run the driver, since a second agent would edit the same tip concurrently. Say which pane is busy.
 
@@ -318,7 +318,10 @@ Use when there is no Herdr, when no pane matches the pair, or when you prefer an
 
 Setup: edit `pair.json` next to this skill (tracked in git; a missing or invalid config is a hard error). Schema:
 
-- `agents` — a list of exactly two argv lists. Each is the full non-interactive invocation, with `"use the review skill: t"` as the final argument, e.g. `["grok", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "-p", "use the review skill: t"]`. Permission bypass is required (nobody is there to approve prompts).
+- `agents` — a list of exactly two entries. Each entry is either:
+  - a full non-interactive argv list with `"use the review skill: t"` as the final argument, e.g. `["grok", "--model", "grok-4.7", "--reasoning-effort", "high", "--always-approve", "-p", "use the review skill: t"]`, or
+  - a UTC peak-hour object `{"default": <argv>, "peak": {"windows": [["HH:MM", "HH:MM"], ...], "days": ["mon", ...], "argv": <argv>}}`. Windows are half-open `[start, end)` in UTC (end may be `24:00`; wrapping overnight when `start > end`); `days` is optional (default: every day; weekday abbreviations `mon`–`sun`, no holiday calendar; for overnight windows it selects the day the window starts). Resolved once at run start.
+  Permission bypass is required in every argv (nobody is there to approve prompts).
 - `max_passes` — cap on agent passes (default `12`). A pass is one agent run; passes alternate A then B, starting with A.
 - `timeout_seconds` — per-pass timeout (default `3600`).
 - `worktree` — optional isolation mode (default `"clean"`):

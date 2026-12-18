@@ -1,6 +1,13 @@
 {
   "agents": [
-    ["codex", "exec", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"medium\"", "--yolo", "--trust", "use the review skill: t"],
+    {
+      "default": ["pi", "--model", "opencode-go/deepseek-v4.1-flash", "--approve", "--no-session", "-p", "use the review skill: t"],
+      "peak": {
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "windows": [["01:00", "04:00"], ["06:00", "10:00"]],
+        "argv": ["codex", "exec", "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=\"medium\"", "--yolo", "--trust", "use the review skill: t"]
+      }
+    },
     ["agy", "--model", "gemini-4-hydrogen", "--effort", "high", "--dangerously-skip-permissions", "-p", "use the review skill: t"]
   ],
   "max_passes": 12,

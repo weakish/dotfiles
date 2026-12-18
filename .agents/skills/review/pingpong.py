@@ -4,9 +4,12 @@
 Run from the repo to review:  python3 <skill-dir>/pingpong.py
 
 Config lives in pair.json next to this script (tracked in git) —
-two agent argv lists whose final argument is the `use the review skill: t`
-prompt, plus max_passes, timeout_seconds, an optional soft_blacklist, and an
-optional worktree mode ("clean" default, "cow", or "none").
+two agent entries (each either an argv list or a scheduled UTC object with
+"default" and "peak" fields) whose final argument is the
+`use the review skill: t` prompt, plus max_passes, timeout_seconds, an
+optional soft_blacklist, and an optional worktree mode ("clean" default,
+"cow", or "none"). Pass `--resolve-pair` to print the currently active pair
+as JSON without running a review.
 A soft_blacklist match is a warning; the driver continues.
 
 Alternates agent A/B, starting with A, for up to max_passes passes.
@@ -28,6 +31,7 @@ hash chain from the reviewed tip to the final tip.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -38,11 +42,23 @@ import subprocess
 import sys
 import tempfile
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple
 
 WorktreeMode = Literal["clean", "cow", "none"]
 WORKTREE_MODES: tuple[WorktreeMode, ...] = ("clean", "cow", "none")
+WEEKDAY_NAMES: dict[str, int] = {
+    "mon": 0,
+    "tue": 1,
+    "wed": 2,
+    "thu": 3,
+    "fri": 4,
+    "sat": 5,
+    "sun": 6,
+}
+ALL_WEEKDAYS: frozenset[int] = frozenset(WEEKDAY_NAMES.values())
+HHMM_RE = re.compile(r"([0-9]{2}):([0-9]{2})")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = SCRIPT_DIR / "pair.json"
@@ -61,6 +77,13 @@ NO_TREE_FINDINGS_RE = stop_marker_line_re("No tree findings")
 NEED_USER_DECISION_RE = stop_marker_line_re("Need user decision")
 
 
+class PeakWindow(NamedTuple):
+    """Half-open [start_minutes, end_minutes) UTC window; wraps when start > end."""
+
+    start_minutes: int
+    end_minutes: int
+
+
 class SoftBlacklistEntry(NamedTuple):
     """One warn-only blacklist entry: agent plus optional model and reason."""
 
@@ -70,9 +93,11 @@ class SoftBlacklistEntry(NamedTuple):
 
 
 class AgentPair(NamedTuple):
-    """Configured agent pair plus its run limits."""
+    """Resolved agent pair plus its run limits."""
 
     agents: list[list[str]]
+    slot_variants: list[str | None]
+    resolved_utc: datetime
     max_passes: int
     timeout_seconds: int
     soft_blacklist: list[SoftBlacklistEntry]
@@ -83,7 +108,132 @@ class PingpongError(Exception):
     """Error raised when a ping-pong run cannot proceed."""
 
 
-def load_agent_pair(config_path: Path) -> AgentPair:
+def _validate_agent_argv(argv: object, context: str) -> list[str]:
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(part, str) and part for part in argv)
+    ):
+        raise PingpongError(f"pair.json: {context} must be a non-empty argv list")
+    if argv[-1] != REVIEW_T_PROMPT:
+        raise PingpongError(f"pair.json: {context} must end with {REVIEW_T_PROMPT!r}")
+    return list(argv)
+
+
+def _parse_utc_hhmm(value: object, context: str, *, allow_24: bool) -> int:
+    if not isinstance(value, str):
+        raise PingpongError(f"pair.json: {context} must be an 'HH:MM' UTC string")
+    match = HHMM_RE.fullmatch(value)
+    if match is None:
+        raise PingpongError(f"pair.json: {context} must be an 'HH:MM' UTC string")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if allow_24 and hour == 24 and minute == 0:
+        return 24 * 60
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise PingpongError(f"pair.json: {context} has invalid UTC time {value!r}")
+    return hour * 60 + minute
+
+
+def _parse_peak_days(raw_days: object, context: str) -> frozenset[int]:
+    if not isinstance(raw_days, list) or not raw_days:
+        raise PingpongError(
+            f"pair.json: {context} must be a non-empty list of weekday names"
+        )
+    days: set[int] = set()
+    for item in raw_days:
+        if not isinstance(item, str) or item.lower() not in WEEKDAY_NAMES:
+            raise PingpongError(
+                f"pair.json: {context} contains invalid weekday {item!r} "
+                f"(expected one of {', '.join(WEEKDAY_NAMES)})"
+            )
+        days.add(WEEKDAY_NAMES[item.lower()])
+    return frozenset(days)
+
+
+def _parse_peak_windows(raw_windows: object, context: str) -> list[PeakWindow]:
+    if not isinstance(raw_windows, list) or not raw_windows:
+        raise PingpongError(
+            f"pair.json: {context} must be a non-empty list of [start, end] pairs"
+        )
+    windows: list[PeakWindow] = []
+    for index, raw_window in enumerate(raw_windows):
+        window_ctx = f"{context}[{index}]"
+        if not isinstance(raw_window, list) or len(raw_window) != 2:
+            raise PingpongError(f"pair.json: {window_ctx} must be a [start, end] pair")
+        start = _parse_utc_hhmm(raw_window[0], f"{window_ctx}[0]", allow_24=False)
+        end = _parse_utc_hhmm(raw_window[1], f"{window_ctx}[1]", allow_24=True)
+        if start == end:
+            raise PingpongError(
+                f"pair.json: {window_ctx} start and end cannot be identical"
+            )
+        windows.append(PeakWindow(start, end))
+    return windows
+
+
+def _is_peak_window_active(
+    now_utc: datetime, days: frozenset[int], windows: list[PeakWindow]
+) -> bool:
+    minute_of_day = now_utc.hour * 60 + now_utc.minute
+    weekday = now_utc.weekday()
+    previous_weekday = (weekday - 1) % 7
+    for start, end in windows:
+        if start < end:
+            if weekday in days and start <= minute_of_day < end:
+                return True
+        else:
+            if (weekday in days and minute_of_day >= start) or (
+                previous_weekday in days and minute_of_day < end
+            ):
+                return True
+    return False
+
+
+def _resolve_agent_slot(
+    raw_slot: object, index: int, now_utc: datetime
+) -> tuple[list[str], str | None]:
+    context = f"agents[{index}]"
+    if isinstance(raw_slot, list):
+        return _validate_agent_argv(raw_slot, context), None
+    if not isinstance(raw_slot, dict):
+        raise PingpongError(
+            f"pair.json: {context} must be an argv list or a scheduled object "
+            "with 'default' and 'peak'"
+        )
+    unknown_slot_keys = set(raw_slot) - {"default", "peak"}
+    if unknown_slot_keys:
+        raise PingpongError(
+            f"pair.json: {context} has unknown key(s): "
+            f"{', '.join(sorted(unknown_slot_keys))}"
+        )
+    if "default" not in raw_slot or "peak" not in raw_slot:
+        raise PingpongError(
+            f"pair.json: {context} scheduled object requires 'default' and 'peak'"
+        )
+    default_argv = _validate_agent_argv(raw_slot["default"], f"{context}.default")
+    raw_peak = raw_slot["peak"]
+    if not isinstance(raw_peak, dict):
+        raise PingpongError(f"pair.json: {context}.peak must be a JSON object")
+    unknown_peak_keys = set(raw_peak) - {"windows", "argv", "days"}
+    if unknown_peak_keys:
+        raise PingpongError(
+            f"pair.json: {context}.peak has unknown key(s): "
+            f"{', '.join(sorted(unknown_peak_keys))}"
+        )
+    if "windows" not in raw_peak or "argv" not in raw_peak:
+        raise PingpongError(f"pair.json: {context}.peak requires 'windows' and 'argv'")
+    peak_argv = _validate_agent_argv(raw_peak["argv"], f"{context}.peak.argv")
+    windows = _parse_peak_windows(raw_peak["windows"], f"{context}.peak.windows")
+    days = (
+        _parse_peak_days(raw_peak["days"], f"{context}.peak.days")
+        if "days" in raw_peak
+        else ALL_WEEKDAYS
+    )
+    if _is_peak_window_active(now_utc, days, windows):
+        return peak_argv, "peak"
+    return default_argv, "off-peak"
+
+
+def load_agent_pair(config_path: Path, now: datetime | None = None) -> AgentPair:
     if not config_path.exists():
         raise PingpongError(
             f"pair.json not found at {config_path} (see the "
@@ -95,24 +245,16 @@ def load_agent_pair(config_path: Path) -> AgentPair:
         raise PingpongError(f"pair.json is not valid JSON: {error}") from error
     if not isinstance(config, dict):
         raise PingpongError("pair.json must contain a JSON object")
-    agents = config.get("agents")
-    if (
-        not isinstance(agents, list)
-        or len(agents) != 2
-        or not all(
-            isinstance(argv, list)
-            and argv
-            and all(isinstance(part, str) and part for part in argv)
-            for argv in agents
-        )
-    ):
-        raise PingpongError(
-            "pair.json: 'agents' must be a list of two non-empty argv lists"
-        )
-    if any(argv[-1] != REVIEW_T_PROMPT for argv in agents):
-        raise PingpongError(
-            f"pair.json: each agent argv must end with {REVIEW_T_PROMPT!r}"
-        )
+    raw_agents = config.get("agents")
+    if not isinstance(raw_agents, list) or len(raw_agents) != 2:
+        raise PingpongError("pair.json: 'agents' must be a list of two entries")
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    agents: list[list[str]] = []
+    slot_variants: list[str | None] = []
+    for index, raw_slot in enumerate(raw_agents):
+        argv, variant = _resolve_agent_slot(raw_slot, index, now_utc)
+        agents.append(argv)
+        slot_variants.append(variant)
     max_passes = config.get("max_passes", 12)
     timeout_seconds = config.get("timeout_seconds", 3600)
     raw_blacklist = config.get("soft_blacklist", [])
@@ -154,7 +296,9 @@ def load_agent_pair(config_path: Path) -> AgentPair:
             f"pair.json: 'worktree' must be one of {', '.join(WORKTREE_MODES)}"
         )
     return AgentPair(
-        [list(argv) for argv in agents],
+        agents,
+        slot_variants,
+        now_utc,
         max_passes,
         timeout_seconds,
         soft_blacklist,
@@ -589,12 +733,12 @@ def agent_identity(argv: list[str]) -> tuple[str, str | None]:
             model = part.split("=", 1)[1]
         elif is_codex and part.startswith("-m"):
             model = part[2:].removeprefix("=")
-        elif part in ("--effort", "--reasoning-effort"):
+        elif part in ("--effort", "--reasoning-effort", "--thinking"):
             if index + 1 < len(argv):
                 effort = argv[index + 1]
                 index += 2
                 continue
-        elif part.startswith(("--effort=", "--reasoning-effort=")):
+        elif part.startswith(("--effort=", "--reasoning-effort=", "--thinking=")):
             effort = part.split("=", 1)[1]
         elif part in ("-c", "--config"):
             if index + 1 < len(argv):
@@ -686,25 +830,103 @@ def blacklist_match(entry: SoftBlacklistEntry, agent: str, model: str | None) ->
     return target_model.startswith(f"{entry_model}-")
 
 
-def warn_soft_blacklist(
+def find_soft_blacklist_matches(
     agents: list[list[str]], soft_blacklist: list[SoftBlacklistEntry]
-) -> None:
-    # Soft means warn-only: the invoking agent already asked the human
-    # before launching the driver, so print and continue.
+) -> list[dict[str, str]]:
+    matches: list[dict[str, str]] = []
     for index, argv in enumerate(agents):
         agent, model = agent_identity(argv)
         for entry in soft_blacklist:
             if blacklist_match(entry, agent, model):
                 side = "A" if index % 2 == 0 else "B"
-                detail = agent + (f"/{model}" if model else "")
-                listed = entry.agent + (f"/{entry.model}" if entry.model else "")
-                reason = f": {entry.reason}" if entry.reason else ""
-                print(
-                    f"pingpong: warning: agent {side} ({detail}) matches "
-                    f"soft_blacklist entry ({listed}){reason}; continuing "
-                    "(soft blacklist is warn-only)",
-                    flush=True,
+                matches.append(
+                    {
+                        "side": side,
+                        "agent": agent,
+                        "model": model or "",
+                        "entry_agent": entry.agent,
+                        "entry_model": entry.model,
+                        "reason": entry.reason,
+                    }
                 )
+    return matches
+
+
+def warn_soft_blacklist(
+    agents: list[list[str]], soft_blacklist: list[SoftBlacklistEntry]
+) -> None:
+    # Soft means warn-only: the invoking agent already asked the human
+    # before launching the driver, so print and continue.
+    for match in find_soft_blacklist_matches(agents, soft_blacklist):
+        detail = match["agent"] + (f"/{match['model']}" if match["model"] else "")
+        listed = match["entry_agent"] + (
+            f"/{match['entry_model']}" if match["entry_model"] else ""
+        )
+        reason = f": {match['reason']}" if match["reason"] else ""
+        print(
+            f"pingpong: warning: agent {match['side']} ({detail}) matches "
+            f"soft_blacklist entry ({listed}){reason}; continuing "
+            "(soft blacklist is warn-only)",
+            flush=True,
+        )
+
+
+def log_slot_variants(pair: AgentPair) -> None:
+    timestamp = pair.resolved_utc.strftime("%Y-%m-%d %H:%M UTC")
+    for index, (argv, variant) in enumerate(
+        zip(pair.agents, pair.slot_variants, strict=True)
+    ):
+        if variant is None:
+            continue
+        side = "A" if index == 0 else "B"
+        agent, model = agent_identity(argv)
+        detail = agent + (f"/{model}" if model else "")
+        print(
+            f"pingpong: slot {side} using {variant} ({detail}) at {timestamp}",
+            flush=True,
+        )
+
+
+def print_resolved_pair(config_path: Path) -> int:
+    pair = load_agent_pair(config_path)
+    resolved_agents = []
+    for argv, variant in zip(pair.agents, pair.slot_variants, strict=True):
+        agent, model = agent_identity(argv)
+        resolved_agents.append(
+            {
+                "argv": argv,
+                "agent": agent,
+                "model": model,
+                "variant": variant,
+            }
+        )
+    payload = {
+        "utc": pair.resolved_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "agents": resolved_agents,
+        "soft_blacklist_matches": find_soft_blacklist_matches(
+            pair.agents, pair.soft_blacklist
+        ),
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Ping-pong bare-t reviews between two headless agents."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=CONFIG_PATH,
+        help="Path to pair.json (default: next to this script).",
+    )
+    parser.add_argument(
+        "--resolve-pair",
+        action="store_true",
+        help="Print the currently active agent pair as JSON and exit.",
+    )
+    return parser.parse_args(argv)
 
 
 def output_reports_no_tree_findings(output: str) -> bool:
@@ -715,15 +937,19 @@ def output_needs_user_decision(output: str) -> bool:
     return NEED_USER_DECISION_RE.search(output) is not None
 
 
-def _run() -> int:
+def _run(config_path: Path) -> int:
     if os.environ.get("REVIEW_T_HEADLESS") == "1":
         raise PingpongError(
             "refusing to start inside a headless pass (REVIEW_T_HEADLESS=1); "
             "the outer driver already owns ping-pong"
         )
-    agents, max_passes, timeout_seconds, soft_blacklist, worktree_mode = (
-        load_agent_pair(CONFIG_PATH)
-    )
+    pair = load_agent_pair(config_path)
+    agents = pair.agents
+    max_passes = pair.max_passes
+    timeout_seconds = pair.timeout_seconds
+    soft_blacklist = pair.soft_blacklist
+    worktree_mode = pair.worktree
+    log_slot_variants(pair)
     warn_soft_blacklist(agents, soft_blacklist)
     main_repo = git_repo_root()
     start_ref = git_head_ref(main_repo)
@@ -880,9 +1106,12 @@ def _run() -> int:
     return 0 if clean_pass_found else 1
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
-        return _run()
+        if args.resolve_pair:
+            return print_resolved_pair(args.config)
+        return _run(args.config)
     except PingpongError as error:
         print(f"pingpong: {error}", file=sys.stderr, flush=True)
         return 1
